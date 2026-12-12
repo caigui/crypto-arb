@@ -11,12 +11,14 @@ import FundingPage from './FundingPage.vue'
 import LpPage from './LpPage.vue'
 import MechanismPage from './MechanismPage.vue'
 import BasisPage from './BasisPage.vue'
+import ExitPage from './ExitPage.vue'
 
 const tab = ref('lp')
 const NAV = [
   { key: 'lp', label: 'LP 收益真相', hint: '池子手续费 − 无常损失 + 对冲' },
   { key: 'mech', label: 'LP 加对冲', hint: '同样的波动，方向不同结果怎么变' },
   { key: 'basis', label: '期现回放', hint: '现货买 + 永续空：要拿多久才回本' },
+  { key: 'exit', label: '进场门槛', hint: '价差要多大才值得做：跨所双永续' },
   { key: 'funding', label: '资金费率', hint: '期现 / 跨所，扣成本后的净年化' },
   ...(import.meta.env.DEV ? [{ key: 'spread', label: '跨所价差', hint: '第一周：现货搬砖为什么不行（仅本机）' }] : []),
 ]
@@ -85,6 +87,7 @@ onBeforeUnmount(() => stopPoll && stopPoll())
           <LpPage v-if="tab === 'lp'" />
           <MechanismPage v-else-if="tab === 'mech'" />
           <BasisPage v-else-if="tab === 'basis'" />
+          <ExitPage v-else-if="tab === 'exit'" />
           <FundingPage v-else-if="tab === 'funding'" />
           <component :is="SpreadPage" v-else-if="SpreadPage" />
         </div>

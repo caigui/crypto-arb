@@ -30,6 +30,8 @@ import funding as fd  # noqa: E402
 import lp  # noqa: E402
 import lp_sim  # noqa: E402
 import basis_sim  # noqa: E402
+import hl  # noqa: E402
+import exit_sim  # noqa: E402
 from config import LOG_DIR  # noqa: E402
 
 PORT = int(os.getenv("DASH_BACKEND_PORT", "8105"))   # 端口在 .env 配置，避开 ARB 下其他程序；ARM 上用 8106（8105 被宽基资金跟踪占用）
@@ -697,9 +699,14 @@ async def lifespan(app):
     threading.Thread(target=lp_loop, daemon=True).start()
     threading.Thread(target=_funding_history_job, daemon=True).start()
     threading.Thread(target=_prefetch_job, daemon=True).start()
+    threading.Thread(target=_exit_job, daemon=True).start()
     threading.Thread(target=_restart_watchdog, daemon=True).start()
     yield
     STOP.set()
+    try:
+        fd.close_sync_exchanges()      # 关掉复用的同步 ccxt 实例
+    except Exception:  # noqa: BLE001
+        pass
 
 
 app = FastAPI(title="crypto-arb dashboard", lifespan=lifespan)
@@ -984,6 +991,103 @@ def api_basis(exchange: str = "okx", base: str = "BTC", notional: float = 10000.
                 ("该所挂单费率没有核对，选了挂单方式也按吃单算" if fellback else f"费率取自 {exchange} 的{'已核对' if fd.fees_of(exchange).get('verified') else '未核对（通用档）'}费率"),
                 "过去 30 天的结果不代表未来；费率可能转负",
             ]}
+
+
+EXIT_CACHE = {"at": 0.0, "hl": {}, "other": {}, "notes": {}, "status": "empty"}   # 原始小时/8h 费率，只由后台线程写
+EXIT_LOCK = threading.Lock()
+EXIT_RESULT = {}            # (本金, 三个费率) -> (数据时间戳, 结果)；数据一刷新旧结果自动作废
+EXIT_TTL_S = 3 * 3600
+EXIT_COINS = ("BTC", "ETH")
+
+
+def _exit_refresh():
+    """后台取数：Hyperliquid 近 30 天每小时费率 + okx/gate/bitget 的 8h 费率。任一失败就保留旧缓存。"""
+    hl_rows, other, notes = {}, {}, {}
+    for coin in EXIT_COINS:
+        rows, note = hl.fetch_funding_history(coin, days=30)
+        notes[f"hl|{coin}"] = note
+        if rows: hl_rows[coin] = rows
+    for ex_id in ("okx", "gate", "bitget"):
+        for coin in EXIT_COINS:
+            rows, note = fd.fetch_funding_history_sync(ex_id, coin, days=30)
+            notes[f"{ex_id}|{coin}"] = note
+            if rows: other[f"{ex_id}|{coin}"] = rows
+    with EXIT_LOCK:
+        if hl_rows and other:
+            EXIT_CACHE.update({"at": time.time(), "hl": hl_rows, "other": other, "notes": notes, "status": "ok"})
+        else:
+            EXIT_CACHE["notes"] = notes
+            if EXIT_CACHE["status"] == "empty":
+                EXIT_CACHE["status"] = "failed"
+    return notes
+
+
+def _exit_job():
+    """后台线程：启动约 90 秒后取一次，之后每 3 小时刷新。公网请求只读 EXIT_CACHE，绝不联网。"""
+    time.sleep(90)
+    while not STOP.is_set():
+        try:
+            notes = _exit_refresh()
+            print(f"[进场门槛] 取数完成：{ {k: v[:30] for k, v in notes.items()} }")
+        except Exception as e:  # noqa: BLE001
+            print(f"[进场门槛] 异常：{type(e).__name__}: {e}")
+        STOP.wait(EXIT_TTL_S)
+
+
+@app.get("/api/exit_sweep")
+def api_exit_sweep(notional: float = 10000.0, fee_hl: float = 0.045, fee_other: float = 0.05, slip: float = 0.02):
+    """进场门槛扫描。费率参数单位是 %（0.045 即 0.045%）。只读缓存，现场回放（六组×八个门槛，毫秒级）。"""
+    notional = round(max(1000.0, min(notional, 1_000_000.0)), 0)
+    fee_hl, fee_other, slip = (round(max(0.0, min(x, 1.0)), 4) for x in (fee_hl, fee_other, slip))   # 单位 %，夹紧到 0~1%，回显也用夹紧后的值
+    fh, fo, sl = fee_hl / 100.0, fee_other / 100.0, slip / 100.0
+    ck = (notional, fee_hl, fee_other, slip)
+    with EXIT_LOCK:
+        hit = EXIT_RESULT.get(ck)
+        if hit and hit[0] == EXIT_CACHE["at"]:
+            return hit[1]            # 同一份数据 + 同一组参数：直接返回，不重复回放
+    with EXIT_LOCK:
+        c = {"at": EXIT_CACHE["at"], "hl": EXIT_CACHE["hl"], "other": EXIT_CACHE["other"], "status": EXIT_CACHE["status"]}
+    if c["status"] != "ok":
+        return {"ok": False, "preparing": c["status"] == "empty",
+                "error": "数据准备中：后台正在取 Hyperliquid 与三家交易所的费率历史，几分钟后刷新" if c["status"] == "empty"
+                else "取数失败，稍后会自动重试"}
+    groups = []
+    for coin in EXIT_COINS:
+        for ex_id in ("okx", "gate", "bitget"):
+            o = c["other"].get(f"{ex_id}|{coin}")
+            if coin not in c["hl"] or not o:
+                continue
+            hr = exit_sim.build_hourly(c["hl"][coin], o)
+            if len(hr) < 48:
+                continue
+            groups.append({"coin": coin, "ex": ex_id, "hours": len(hr),
+                           "stats": exit_sim.spread_stats(hr),
+                           "sweep": exit_sim.sweep_thresholds(hr, notional=notional, fee_hl=fh, fee_other=fo, slip=sl),
+                           "hold": exit_sim.hold_forever(hr, notional=notional, fee_hl=fh, fee_other=fo, slip=sl)})
+    if not groups:
+        return {"ok": False, "error": "没有可回放的组合"}
+    tot = []
+    for i, th in enumerate(exit_sim.SWEEP_THRESHOLDS):
+        tot.append({"th": th, "n_trades": sum(g["sweep"][i]["n_trades"] for g in groups),
+                    "net": round(sum(g["sweep"][i]["net"] for g in groups), 2)})
+    res = {"ok": True, "updated": datetime.fromtimestamp(c["at"]).strftime("%Y-%m-%d %H:%M"),
+            "params": {"notional": notional, "fee_hl_pct": fee_hl, "fee_other_pct": fee_other, "slip_pct": slip,
+                       "thresholds": exit_sim.SWEEP_THRESHOLDS, "fees_verified": False},
+            "payback": exit_sim.payback_table(notional, fh, fo, sl),
+            "groups": groups, "total": tot,
+            "hold_total": round(sum((g["hold"] or {}).get("net", 0) for g in groups), 2),
+            "caveats": [
+                "回放只覆盖 BTC、ETH 和过去 30 天；这个月两个币的费率都很平淡，不代表极端行情",
+                "Hyperliquid 手续费用公开档位 0.045%，okx/gate/bitget 用 0.05%，滑点 0.02%/次，均未核对",
+                "对手所按 8 小时结算，价差用'最近一次已发生的档位'计算，不偷看未来",
+                "没有计入资金占用成本、两边保证金闲置、提现、强平风险",
+                "'一直拿'是对照：开一次、拿到底，只付一次摩擦",
+            ]}
+    with EXIT_LOCK:
+        if len(EXIT_RESULT) > 200:            # 参数组合防膨胀：满了就清空
+            EXIT_RESULT.clear()
+        EXIT_RESULT[ck] = (c["at"], res)
+    return res
 
 
 def _basis_selftest():

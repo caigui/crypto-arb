@@ -406,55 +406,99 @@ async def fetch_all(exs, cache=None):
 HIST_CACHE_TTL = 6 * 3600
 
 
-def fetch_funding_history_sync(ex_id, base, days=30):
-    """同步取某交易所某币过去 days 天的资金费率历史，返回 [{'t': 毫秒时间戳, 'rate': 单次费率, 'interval_h': 周期小时}]。
-    每家的周期不同（okx/gate/bitget 的 BTC、ETH 多为 8h，部分币 4h），按相邻两条的时间差推算，推不出来用 8h。
-    失败返回 (None, 说明)。注意：这里用同步 ccxt，调用方放在线程里，不要放进事件循环。"""
-    import time as _t
-    import ccxt
-    params = {"enableRateLimit": True, "timeout": 25000, "options": {"defaultType": "swap"}}
-    proxy = get("HTTPS_PROXY")
-    if proxy:
-        params["httpsProxy"] = proxy
-    ex = getattr(ccxt, ex_id)(params)
-    sym = f"{base}/USDT:USDT"
-    try:
-        ex.load_markets()
-        if sym not in ex.markets:
-            return None, f"{ex_id} 没有 {sym}"
-        since = int((_t.time() - days * 86400) * 1000)
-        out, cursor = [], since
-        for _ in range(8):                                     # 最多翻 8 页，防止死循环
-            page = ex.fetch_funding_rate_history(sym, since=cursor, limit=100)
-            if not page:
-                break
-            out.extend(page)
-            last = page[-1]["timestamp"]
-            if last is None or last <= cursor or len(page) < 5:
-                break
-            cursor = last + 1
-        if not out:
-            return None, f"{ex_id} {base} 返回空"
-        seen, rows = set(), []
-        for r in sorted(out, key=lambda x: x["timestamp"]):
-            if r["timestamp"] in seen or r.get("fundingRate") is None:
-                continue
-            seen.add(r["timestamp"]); rows.append({"t": r["timestamp"], "rate": float(r["fundingRate"])})
-        if len(rows) < 2:
-            return None, f"{ex_id} {base} 只有 {len(rows)} 条"
-        gaps = sorted((rows[i]["t"] - rows[i - 1]["t"]) / 3600000.0 for i in range(1, len(rows)))
-        h = gaps[len(gaps) // 2]
-        h = min((1, 2, 4, 8), key=lambda c: abs(c - h))        # 吸附到常见周期
-        for r in rows:
-            r["interval_h"] = h
-        return rows, "ok"
-    except Exception as e:  # noqa: BLE001
-        return None, f"{ex_id} {base}: {type(e).__name__}: {str(e)[:120]}"
-    finally:
+# ---------------- 同步 ccxt 实例复用（修内存泄漏）----------------
+# 原写法：每次取数都新建实例 + load_markets()（上万个市场对象，一次涨 3~6MB 且 Python 不还给系统），
+# 后台任务每 6 小时跑十几次，几天就把内存撑高。改为：每家交易所只建一个同步实例、只 load_markets 一次，
+# 之后复用。同步版 ccxt 不是线程安全的，而"资金费率历史"和"期现预取"是两个线程，所以每家一把锁。
+# 代价：markets 不会自动刷新（新上市/下架的币要重启才更新）；我们只取 BTC、ETH，不受影响。
+import threading as _threading
+_SYNC_EX = {}                                   # ex_id -> 已 load_markets 的同步实例
+_SYNC_LOCKS = {e: _threading.Lock() for e in ("okx", "gate", "bitget", "bybit", "binance")}
+_SYNC_GUARD = _threading.Lock()
+
+
+def _sync_lock(ex_id):
+    with _SYNC_GUARD:
+        if ex_id not in _SYNC_LOCKS:
+            _SYNC_LOCKS[ex_id] = _threading.Lock()
+        return _SYNC_LOCKS[ex_id]
+
+
+def _get_sync_ex(ex_id, default_type=None):
+    """取（或建）这家交易所的同步实例。调用方必须已持有 _sync_lock(ex_id)。
+    default_type：'swap' 时建永续用的实例；None 为默认。两种用法 markets 内容一致，只共用一个实例，
+    取永续资金费率时通过 symbol 里的 ':USDT' 区分，不依赖 defaultType。"""
+    ex = _SYNC_EX.get(ex_id)
+    if ex is None:
+        import ccxt
+        params = {"enableRateLimit": True, "timeout": 25000}
+        proxy = get("HTTPS_PROXY")
+        if proxy:
+            params["httpsProxy"] = proxy
+        ex = getattr(ccxt, ex_id)(params)
+        ex.load_markets()                       # 只此一次
+        _SYNC_EX[ex_id] = ex
+    return ex
+
+
+def _drop_sync_ex(ex_id):
+    """这家的实例出了网络类错误：丢掉，下次重建（避免一直持有坏连接）。调用方须持锁。"""
+    ex = _SYNC_EX.pop(ex_id, None)
+    if ex is not None:
         try:
             ex.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def close_sync_exchanges():
+    """服务退出时统一关闭。"""
+    for k in list(_SYNC_EX):
+        with _sync_lock(k):
+            _drop_sync_ex(k)
+
+
+def fetch_funding_history_sync(ex_id, base, days=30):
+    """同步取某交易所某币过去 days 天的资金费率历史，返回 [{'t': 毫秒时间戳, 'rate': 单次费率, 'interval_h': 周期小时}]。
+    每家的周期不同（okx/gate/bitget 的 BTC、ETH 多为 8h，部分币 4h），按相邻两条的时间差推算，推不出来用 8h。
+    失败返回 (None, 说明)。注意：这里用同步 ccxt，调用方放在线程里，不要放进事件循环。
+    复用每家一个的同步实例（见上方说明），不再每次新建 + load_markets。"""
+    import time as _t
+    sym = f"{base}/USDT:USDT"
+    with _sync_lock(ex_id):
+        try:
+            ex = _get_sync_ex(ex_id)
+            if sym not in ex.markets:
+                return None, f"{ex_id} 没有 {sym}"
+            since = int((_t.time() - days * 86400) * 1000)
+            out, cursor = [], since
+            for _ in range(8):                                     # 最多翻 8 页，防止死循环
+                page = ex.fetch_funding_rate_history(sym, since=cursor, limit=100)
+                if not page:
+                    break
+                out.extend(page)
+                last = page[-1]["timestamp"]
+                if last is None or last <= cursor or len(page) < 5:
+                    break
+                cursor = last + 1
+            if not out:
+                return None, f"{ex_id} {base} 返回空"
+            seen, rows = set(), []
+            for r in sorted(out, key=lambda x: x["timestamp"]):
+                if r["timestamp"] in seen or r.get("fundingRate") is None:
+                    continue
+                seen.add(r["timestamp"]); rows.append({"t": r["timestamp"], "rate": float(r["fundingRate"])})
+            if len(rows) < 2:
+                return None, f"{ex_id} {base} 只有 {len(rows)} 条"
+            gaps = sorted((rows[i]["t"] - rows[i - 1]["t"]) / 3600000.0 for i in range(1, len(rows)))
+            h = gaps[len(gaps) // 2]
+            h = min((1, 2, 4, 8), key=lambda c: abs(c - h))        # 吸附到常见周期
+            for r in rows:
+                r["interval_h"] = h
+            return rows, "ok"
+        except Exception as e:  # noqa: BLE001
+            _drop_sync_ex(ex_id)                                   # 出错就丢弃实例，下次重建
+            return None, f"{ex_id} {base}: {type(e).__name__}: {str(e)[:120]}"
 
 
 def daily_funding_apr(rows, tz_offset_h=0):
@@ -475,31 +519,23 @@ def daily_funding_apr(rows, tz_offset_h=0):
 
 def fetch_daily_ohlcv_sync(ex_id, symbol, days=30):
     """同步取某交易所某交易对（现货如 'BTC/USDT'，永续如 'BTC/USDT:USDT'）的日线收盘价。
-    返回 (days_list, 说明)，days_list = [{'t': 秒级时间戳（当天 UTC 0 点）, 'close': 收盘价, 'volume': 成交额}]，时间正序。"""
+    返回 (days_list, 说明)，days_list = [{'t': 秒级时间戳（当天 UTC 0 点）, 'close': 收盘价, 'volume': 成交额}]，时间正序。
+    复用每家一个的同步实例（见上方说明），不再每次新建 + load_markets。"""
     import time as _t
-    import ccxt
-    params = {"enableRateLimit": True, "timeout": 25000}
-    proxy = get("HTTPS_PROXY")
-    if proxy:
-        params["httpsProxy"] = proxy
-    ex = getattr(ccxt, ex_id)(params)
-    try:
-        ex.load_markets()
-        if symbol not in ex.markets:
-            return None, f"{ex_id} 没有 {symbol}"
-        since = int((_t.time() - (days + 2) * 86400) * 1000)
-        raw = ex.fetch_ohlcv(symbol, "1d", since=since, limit=days + 5)
-        if not raw:
-            return None, f"{ex_id} {symbol} 日线返回空"
-        out = [{"t": int(r[0] // 1000), "close": float(r[4]), "volume": float(r[5] or 0.0)} for r in raw if r[4]]
-        # 最后一根是"今天"，还没收盘，丢掉，只用已收盘的日线
-        if out and out[-1]["t"] >= int(_t.time()) // 86400 * 86400:
-            out = out[:-1]
-        return out[-days:], "ok"
-    except Exception as e:  # noqa: BLE001
-        return None, f"{ex_id} {symbol}: {type(e).__name__}: {str(e)[:120]}"
-    finally:
+    with _sync_lock(ex_id):
         try:
-            ex.close()
-        except Exception:  # noqa: BLE001
-            pass
+            ex = _get_sync_ex(ex_id)
+            if symbol not in ex.markets:
+                return None, f"{ex_id} 没有 {symbol}"
+            since = int((_t.time() - (days + 2) * 86400) * 1000)
+            raw = ex.fetch_ohlcv(symbol, "1d", since=since, limit=days + 5)
+            if not raw:
+                return None, f"{ex_id} {symbol} 日线返回空"
+            out = [{"t": int(r[0] // 1000), "close": float(r[4]), "volume": float(r[5] or 0.0)} for r in raw if r[4]]
+            # 最后一根是"今天"，还没收盘，丢掉，只用已收盘的日线
+            if out and out[-1]["t"] >= int(_t.time()) // 86400 * 86400:
+                out = out[:-1]
+            return out[-days:], "ok"
+        except Exception as e:  # noqa: BLE001
+            _drop_sync_ex(ex_id)
+            return None, f"{ex_id} {symbol}: {type(e).__name__}: {str(e)[:120]}"
