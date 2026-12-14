@@ -68,6 +68,14 @@ const breakevenOf = (b) => {
 }
 const onlyMajor = ref(true)       // 默认只看主流币，避免一打开就是几百个小币
 const onlyDoable = ref(false)     // 只看"能做期现"的
+const hlMinVlm = ref(1_000_000)   // Hyperliquid 日成交额门槛（美元）。只作用于"有 HL 数据"的币；0 = 不过滤
+const VLM_OPTIONS = [
+  { label: 'HL 不限成交额', value: 0 },
+  { label: 'HL 日成交额 ≥ 10 万', value: 100_000 },
+  { label: 'HL 日成交额 ≥ 100 万', value: 1_000_000 },
+  { label: 'HL 日成交额 ≥ 1000 万', value: 10_000_000 },
+]
+const usdShort = (v) => (v === null || v === undefined ? '—' : v >= 1e8 ? (v / 1e8).toFixed(1) + ' 亿' : v >= 1e4 ? (v / 1e4).toFixed(0) + ' 万' : Math.round(v).toString())
 
 // 主流币清单（可按需增减）。搜索框有输入时，会忽略这个开关，直接在全部币里搜。
 const MAJORS = new Set([
@@ -75,6 +83,9 @@ const MAJORS = new Set([
   'BCH', 'ATOM', 'UNI', 'NEAR', 'APT', 'ARB', 'OP', 'SUI', 'AAVE', 'FIL', 'ETC', 'HYPE', 'TON', 'ENA',
 ])
 
+// 期现行是否"可信"：费率年化没有超过 200%，且至少有两家 CEX 能互相印证。不可信的行仍然显示，但排到后面，也不参与"当前净年化最高"
+const carryTrusted = (b) => !b.carry_abnormal && !b.single_source
+const hlThin = (b) => hlMinVlm.value > 0 && b.hl_vlm_usd !== null && b.hl_vlm_usd !== undefined && b.hl_vlm_usd < hlMinVlm.value
 const ageText = (sec) => (sec && sec > 0 ? ` · ${Math.max(1, Math.round(sec / 60))}分前` : '')
 const apr = (v, d = 2) => (v === null || v === undefined ? '-' : (v * 100).toFixed(d) + '%')
 const sign = (v) => (v === null || v === undefined ? '' : v > 0 ? 'success' : v < 0 ? 'error' : 'default')
@@ -110,13 +121,13 @@ const rows = computed(() => {
   }
   if (onlyDoable.value) list = list.filter((b) => b.carry_apr !== null && b.carry_apr !== undefined)
   if (!showUnknown.value) list = list.filter((b) => !b.any_unknown_interval)
-  // 能做期现的排最前（按重算后的净年化）；不能做的排后面（按跨所年化差）
+  // 排序：① 能做期现且可信（按重算后的净年化）→ ② 能做期现但不可信（费率异常或只有一家）→ ③ 不能做期现（按排除默认值/异常值后的跨所年化差）
+  const tier = (b) => (netOf(b) === null ? 2 : carryTrusted(b) ? 0 : 1)
   return [...list].sort((a, b) => {
-    const an = netOf(a), bn = netOf(b)
-    const ac = an !== null, bc = bn !== null
-    if (ac !== bc) return ac ? -1 : 1
-    if (ac) return bn - an
-    return (b.spread_apr ?? -Infinity) - (a.spread_apr ?? -Infinity)
+    const ta = tier(a), tb = tier(b)
+    if (ta !== tb) return ta - tb
+    if (ta < 2) return netOf(b) - netOf(a)
+    return (b.spread_real ?? -Infinity) - (a.spread_real ?? -Infinity)
   })
 })
 
@@ -124,12 +135,14 @@ const columns = computed(() => {
   const exCols = exchanges.value.map((ex) => ({
     title: ex + ' 年化',
     key: 'ex_' + ex,
-    width: 110,
+    width: ex === 'hyperliquid' ? 150 : 110,
     render: (r) => {
       const v = r.venues[ex]
       if (!v) return '-'
       const text = apr(v.apr)
       const unknown = !v.interval_known
+      const isHl = ex === 'hyperliquid'
+      const thin = isHl && hlThin(r)
       return h(
         NTooltip,
         {},
@@ -140,14 +153,17 @@ const columns = computed(() => {
                 v.is_default
                   ? { color: '#8a8f87', textDecoration: 'line-through' }
                   : { color: v.apr > 0 ? '#1d6a4f' : v.apr < 0 ? '#b4402f' : '#6b7d70' },
-                v.age_sec > 0 ? { opacity: 0.55, fontStyle: 'italic' } : {},
+                v.age_sec > 0 || thin ? { opacity: 0.55, fontStyle: 'italic' } : {},
+                { whiteSpace: 'nowrap' },
               ),
-            }, text + (v.is_default ? ' 默认' : '') + (unknown ? ' ⚠' : '') + ageText(v.age_sec)),
+            }, text + (v.is_default ? ' 默认' : '') + (unknown ? ' ⚠' : '') + (thin ? ' 薄' : '') + ageText(v.age_sec)),
           default: () =>
             `单次费率 ${(v.rate * 100).toFixed(5)}% ｜ 结算周期 ${v.interval_h}h` +
             (v.is_default ? ' ｜ 这是交易所的默认基准费率（几轮采样不变），不是真实的多空供需，不计入机会' : '') +
             (v.age_sec > 0 ? ` ｜ 这家交易所本轮取数失败，显示的是 ${Math.round(v.age_sec / 60)} 分钟前的数据` : '') +
-            (unknown ? '（该所未返回周期，按 8h 估算）' : ''),
+            (unknown ? '（该所未返回周期，按 8h 估算）' : '') +
+            (isHl ? ` ｜ Hyperliquid：每小时结算；24h 成交额 ${usdShort(v.vlm_usd)} 美元，持仓量 ${usdShort(v.oi_usd)} 美元` +
+              (thin ? '；成交额低于你设的门槛，盘口可能很薄，看到的价差未必吃得进去' : '') + '；链上永续，没有现货腿' : ''),
         },
       )
     },
@@ -155,7 +171,19 @@ const columns = computed(() => {
   return [
     { title: '币种', key: 'base', width: 90, fixed: 'left' },
     ...exCols,
-    { title: '跨所年化差', key: 'spread_apr', width: 110, render: (r) => apr(r.spread_apr) },
+    {
+      title: '跨所年化差',
+      key: 'spread_apr',
+      width: 110,
+      render: (r) => h(NTooltip, {}, {
+        trigger: () => h('span', { style: { cursor: 'help', color: r.spread_real === null || r.spread_real === undefined ? '#8a8f87' : undefined } },
+          r.spread_real === null || r.spread_real === undefined ? '—' : apr(r.spread_real)),
+        default: () => `排除默认基准费率后，最高所减最低所。` +
+          (r.spread_real === null || r.spread_real === undefined ? '真实费率不足两家（其余是默认值），没有可比的价差。' : '') +
+          (r.spread_apr !== null && r.spread_apr !== undefined ? ` 未排除默认值的原始差：${apr(r.spread_apr)}（含固定利息，容易虚高）。` : ''),
+      }),
+    },
+    { title: 'HL 日成交额', key: 'hl_vlm_usd', width: 110, render: (r) => (r.hl_vlm_usd === null || r.hl_vlm_usd === undefined ? '—' : usdShort(r.hl_vlm_usd)) },
     {
       title: '期现净年化',
       key: 'net_apr',
@@ -180,11 +208,13 @@ const columns = computed(() => {
     {
       title: '提示',
       key: 'flags',
-      width: 190,
+      width: 240,
       render: (r) => {
         const tags = []
         if (r.carry_age_sec > 0) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => `期现数据${Math.max(1, Math.round(r.carry_age_sec / 60))}分钟前` }))
         if (r.single_venue) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '仅一所有此合约' }))
+        else if (r.single_source && netOf(r) !== null) tags.push(h(NTooltip, {}, { trigger: () => h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '单一来源' }), default: () => '做期现的那一家以外，没有第二家 CEX 给出"非默认、同为正"的真实费率来印证（其余家要么没这个合约，要么是默认值，要么是负的；Hyperliquid 是链上永续，不算印证）。不计入"当前净年化最高"，排在可信行后面。' }))
+        if (r.carry_abnormal) tags.push(h(NTooltip, {}, { trigger: () => h(NTag, { size: 'small', type: 'error', bordered: false }, { default: () => '异常' }), default: () => '做期现的费率年化超过 200%，多半是小币每小时结算的瞬时极端读数或特殊合约，不可持续。不计入"当前净年化最高"，排在可信行后面。' }))
         if (r.zero_others) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '其余所费率为 0' }))
         return h(NSpace, { size: 4 }, { default: () => tags })
       },
@@ -218,11 +248,13 @@ const stat = computed(() => {
   if (!data.value) return { n: '-', pos: '-', best: '-' }
   const b = data.value.board
   const withNet = b.filter((x) => netOf(x) !== null)
-  const pos = withNet.filter((x) => netOf(x) > 0)
-  const best = [...withNet].sort((a, c) => netOf(c) - netOf(a))[0]
+  const trusted = withNet.filter(carryTrusted)
+  const pos = trusted.filter((x) => netOf(x) > 0)
+  const best = [...trusted].sort((a, c) => netOf(c) - netOf(a))[0]
+  const doubtful = withNet.length - trusted.length
   return {
     n: b.length,
-    pos: pos.length + ' / ' + withNet.length + '（共 ' + b.length + ' 个币）',
+    pos: pos.length + ' / ' + trusted.length + '（另有 ' + doubtful + ' 个可疑，不计入）',
     best: best ? best.base + ' ' + apr(netOf(best)) : '-',
   }
 })
@@ -296,6 +328,7 @@ const stat = computed(() => {
           <n-switch v-model:value="onlyDoable" />
           <n-text depth="3">隐藏周期未知</n-text>
           <n-switch :value="!showUnknown" @update:value="(v) => (showUnknown = !v)" />
+          <n-select v-model:value="hlMinVlm" :options="VLM_OPTIONS" size="small" style="width: 170px" />
         </n-space>
       </template>
       <n-data-table
@@ -303,7 +336,8 @@ const stat = computed(() => {
         :max-height="520" size="small" :scroll-x="900"
       />
       <n-text depth="3" style="font-size: 12px; display: block; margin-top: 8px">
-        ⚠ = 该所没有返回结算周期，按 8h 估算（目前 bitget 是这种情况）。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
+        ⚠ = 该所没有返回结算周期，按 8h 估算（目前 bitget 是这种情况）。<b>hyperliquid</b> 是链上永续、每小时结算，没有现货，所以它那一列只参与“跨所年化差”，不会被选作期现；
+        “薄”= 它的 24h 成交额低于你设的门槛。<b>排序</b>：先放“能做期现且可信”的（按净年化），再放“可疑”的（标“单一来源”= 做期现的那一家以外，没有第二家 CEX 给出非默认、同为正的真实费率来印证；标“异常”= 费率年化超过 200%），最后是不能做期现的；“当前净年化最高”和“净年化为正”的统计只算可信的。okx / gate / bitget 暂时没有取成交额（要多发请求，gate 本来就容易超时），所以只有 HL 有这一列。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
       </n-text>
     </n-card>
 
@@ -312,7 +346,7 @@ const stat = computed(() => {
     </n-card>
 
     <n-text v-if="data" depth="3" style="display: block; margin-top: 12px; font-size: 12px">
-      最后采样 {{ data.last_at || '-' }}。bybit、binance 在当前代理节点下被地区限制（403 / 451），未纳入。
+      最后采样 {{ data.last_at || '-' }}。bybit、binance 在当前代理节点下被地区限制（403 / 451），未纳入；Hyperliquid 取自它的公开接口（不需要账户）。
     </n-text>
   </div>
 </template>

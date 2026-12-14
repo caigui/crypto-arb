@@ -20,7 +20,9 @@ import ccxt.async_support as ccxta
 from config import get
 
 # ===== 可调参数 =====
-FUNDING_EXCHANGES = ["okx", "gate", "bitget"]   # bybit / binance 在当前网络下 403 / 451
+FUNDING_EXCHANGES = ["okx", "gate", "bitget"]   # 用 ccxt 取数的三家；bybit / binance 在当前网络下 403 / 451
+HL_EXCHANGE = "hyperliquid"                     # 单独走 hl.fetch_snapshot（一个请求取全市场），没有现货腿
+DISPLAY_EXCHANGES = FUNDING_EXCHANGES + [HL_EXCHANGE]   # 页面上显示的列
 HOLD_DAYS = 30                 # 假设持有多少天，用来摊销开平仓成本
 FEE_SPOT_TAKER = 0.0010        # 现货 taker 默认 0.10%（ccxt 默认档位，未计 VIP / 折扣）
 FEE_PERP_TAKER = 0.0005        # 永续 taker 默认 0.05%
@@ -33,8 +35,10 @@ DEFAULT_HOURLY = {
     "okx": [1.25e-5, 2.5e-5],
     "gate": [1.25e-5, 2.5e-5],
     "bitget": [6.25e-6, 1.25e-5],
+    "hyperliquid": [1.25e-5],       # HL 每小时结算，固定利息分量 = 每 8 小时 0.01%
 }
 DEFAULT_TOL = 0.002            # 相对容差 0.2%
+ABNORMAL_APR = 2.0             # |年化| > 200% 视为异常值（小币每小时结算的瞬时极端费率、股票类合约等）：标出来，不参与价差排序。与 lp.FUNDING_ABS_MAX 同一口径
 INIT_TIMEOUT_SEC = 40          # 初始化（load_markets）单次最多等多久，要下载整个市场列表所以更长
 INIT_TRIES = 3                 # 初始化最多试几次
 REJOIN_EVERY = 3               # 有交易所初始化失败时，每隔几轮再尝试把它加回来
@@ -199,13 +203,24 @@ def build_board(all_rows, spot_by_ex=None):
         rows_sorted = sorted(rows, key=lambda x: x["apr"], reverse=True)
         best, worst = rows_sorted[0], rows_sorted[-1]
         spread_apr = best["apr"] - worst["apr"] if len(rows) >= 2 else None
+        # 排除默认基准费率后的价差：默认值是固定利息、不是供需，拿它去减真实费率会造出假价差
+        real = [x for x in rows if not x["is_default"]]
+        abnormal = [x["exchange"] for x in real if abs(x["apr"]) > ABNORMAL_APR]
+        sane = [x for x in real if abs(x["apr"]) <= ABNORMAL_APR]
+        # 价差只在"非默认且非异常"的行里算；异常值单独标出，不拿它去排名（否则榜首永远是几千%的瞬时读数）
+        spread_real = (max(x["apr"] for x in sane) - min(x["apr"] for x in sane)) if len(sane) >= 2 else None
+        hl_row = next((x for x in rows if x["exchange"] == HL_EXCHANGE), None)
 
         # ---- 期现候选：只在"费率为正、且同一所有现货"的行里选年化最高的 ----
         carry = None
         reason = None
-        positives_all = [x for x in rows if x["apr"] > 0]
+        # Hyperliquid 是链上永续，没有现货腿：不参与"期现候选"，只参与跨所价差
+        rows_spot = [x for x in rows if not x.get("no_spot")]
+        positives_all = [x for x in rows_spot if x["apr"] > 0]
         positives = [x for x in positives_all if not x["is_default"]]
-        if not positives_all:
+        if not rows_spot:
+            reason = "只有 Hyperliquid 有这个币：链上永续没有现货腿，做不了期现"
+        elif not positives_all:
             reason = "各所费率均不为正：做空永续要付钱"
         elif not positives:
             reason = "正费率全是交易所默认基准费率（几乎不变），不是真实的多空供需"
@@ -219,13 +234,26 @@ def build_board(all_rows, spot_by_ex=None):
                     with_spot.append(x)
             if with_spot:
                 carry = with_spot[0]
-            elif spot_unknown and not any(base in (spot_by_ex.get(x["exchange"]) or set()) for x in rows):
+            elif spot_unknown and not any(base in (spot_by_ex.get(x["exchange"]) or set()) for x in rows_spot):
                 reason = "现货信息未知（该所没有返回现货市场），不做判断"
             else:
                 reason = "这个币在该所没有 USDT 现货：买不到现货，做不了期现"
 
         # 费率只出现在一家、其余所里没有这个合约：可信度低，标出来
         single_venue = len(rows) == 1
+        # 期现候选的费率是否异常（|年化| > 200%）：用于榜单排序与"当前最高"统计时降权，不改数值
+        carry_abnormal = bool(carry and abs(carry["apr"]) > ABNORMAL_APR)
+        # 期现候选没有"第二家 CEX 的真实费率"印证：做期现的那一家以外，至少还要有一家 **CEX**（不含 HL：链上永续，
+        # 不能用来验证 CEX 的期现费率）给出 **非默认、同方向（为正）** 的费率，才算可信。
+        # 只数"有几家有合约"不够：例如 gate 112%、okx 和 bitget 都是默认值 10.95%，三家都有合约，但只有一家给出真实费率。
+        if carry:
+            n_confirm = sum(1 for x in rows
+                            if x["exchange"] not in (carry["exchange"], HL_EXCHANGE)
+                            and not x["is_default"] and x["apr"] > 0)
+        else:
+            n_confirm = 0
+        single_source = bool(carry) and n_confirm < 1
+        # 保留旧语义的字段名不变（前端已按 single_source 排序/打标签），只是它的含义从"CEX 家数<2"收紧为"无第二家真实费率印证"
         # 一家很高、其余恒为 0：多半是该所自己的特殊合约，标出来
         zero_others = (len(rows) >= 2 and sum(1 for x in rows if abs(x["rate"]) < 1e-12) >= len(rows) - 1
                        and abs(best["apr"]) > 0.5)
@@ -235,11 +263,16 @@ def build_board(all_rows, spot_by_ex=None):
             "venues": {x["exchange"]: {
                 "apr": x["apr"], "rate": x["rate"], "interval_h": x["interval_h"],
                 "interval_known": x["interval_known"], "is_default": x["is_default"],
-                "age_sec": x.get("age_sec", 0), "next_ts": x["next_ts"]} for x in rows},
+                "age_sec": x.get("age_sec", 0), "next_ts": x["next_ts"],
+                "vlm_usd": x.get("vlm_usd"), "oi_usd": x.get("oi_usd")} for x in rows},
             "n_venues": len(rows),
             "best_ex": best["exchange"], "best_apr": best["apr"],
             "worst_ex": worst["exchange"], "worst_apr": worst["apr"],
             "spread_apr": spread_apr,
+            "spread_real": spread_real,
+            "abnormal_ex": abnormal,                      # 哪几家的费率年化 |>200%|（价差不含它们）
+            "hl_vlm_usd": hl_row.get("vlm_usd") if hl_row else None,
+            "hl_oi_usd": hl_row.get("oi_usd") if hl_row else None,
             "carry_ex": carry["exchange"] if carry else None,
             "carry_apr": carry["apr"] if carry else None,
             "carry_age_sec": carry.get("age_sec", 0) if carry else None,
@@ -248,6 +281,9 @@ def build_board(all_rows, spot_by_ex=None):
             "carry_reason": reason,
             "default_only": bool(positives_all) and not positives,
             "single_venue": single_venue,
+            "carry_abnormal": carry_abnormal,
+            "single_source": single_source,
+            "n_confirm": n_confirm,
             "zero_others": zero_others,
             "any_unknown_interval": any(not x["interval_known"] for x in rows),
         })

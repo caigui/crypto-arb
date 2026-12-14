@@ -71,3 +71,80 @@ def fetch_funding_history(coin, days=30, now_ms=None):
     if len(rows) < 24:
         return None, f"HL {coin} 只有 {len(rows)} 条"
     return rows, f"ok（{pages} 页，{len(rows)} 条，覆盖 {(rows[-1]['t'] - rows[0]['t']) / 86400000:.1f} 天）"
+
+
+# ---------------- 全市场当前快照（并入资金费率榜用）----------------
+EXCHANGE_ID = "hyperliquid"
+SNAPSHOT_TIMEOUT = 25
+
+
+def to_base(name, other_bases=None):
+    """Hyperliquid 币名 → 其他交易所常用的基础币名。
+    HL 的千倍币叫 kPEPE / kBONK（k 前缀 + 大写），okx、gate 多数叫 PEPE / BONK，bitget 有的叫 1000BONK。
+    other_bases：其他交易所已出现的基础币名集合；给了就**只在命中的写法里选**（先原名、再去 k、再 1000 前缀），
+    都不命中就返回原名（保证不会把两个不同的币错并到一起）。
+    实测 2026-12-14：179 个在线币里 141 个三家都对得上，36 个只有部分所有，2 个三家都没有。"""
+    cands = [name]
+    if len(name) > 1 and name[0] == "k" and name[1].isupper():
+        b = name[1:]
+        cands += [b, "1000" + b]
+    if other_bases:
+        for c in cands:
+            if c in other_bases:
+                return c
+        return name
+    return cands[1] if len(cands) > 1 else name
+
+
+def fetch_snapshot(other_bases=None):
+    """一次请求取 Hyperliquid 全部在线币的当前费率、成交额、持仓量，整理成与 funding.normalize_one 同结构的行。
+    返回 (rows, 说明)；失败返回 (None, 说明)。**不用 ccxt，不增加 load_markets。**
+    行的额外字段：vlm_usd（24h 成交额）、oi_usd（持仓量，按标记价折美元）、hl_name（HL 原始币名）、no_spot=True（HL 没有现货腿）。"""
+    with _LOCK:
+        try:
+            d = _post({"type": "metaAndAssetCtxs"}, timeout=SNAPSHOT_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            return None, f"HL 快照: {type(e).__name__}: {str(e)[:120]}"
+    try:
+        uni, ctxs = d[0]["universe"], d[1]
+    except Exception as e:  # noqa: BLE001
+        return None, f"HL 快照结构异常: {type(e).__name__}"
+    now_ms = int(time.time() * 1000)
+    # HL 每小时整点结算：下一次结算时间 = 下一个整点
+    next_ts = (now_ms // 3600000 + 1) * 3600000
+    by_base = {}                                   # 基础币名 → 行；撞名时留成交额大的
+    for u, c in zip(uni, ctxs):
+        if u.get("isDelisted"):
+            continue
+        try:
+            rate = float(c.get("funding"))
+        except (TypeError, ValueError):
+            continue
+        name = u["name"]
+        base = to_base(name, other_bases)
+        try:
+            px = float(c.get("markPx") or 0.0)
+        except ValueError:
+            px = 0.0
+        try:
+            oi = float(c.get("openInterest") or 0.0) * px
+        except ValueError:
+            oi = 0.0
+        try:
+            vlm = float(c.get("dayNtlVlm") or 0.0)
+        except ValueError:
+            vlm = 0.0
+        row = {
+            "exchange": EXCHANGE_ID, "symbol": f"{base}/USDC:USDC", "base": base, "hl_name": name,
+            "rate": rate, "interval_h": 1.0, "interval_known": True,
+            "apr": hourly_to_apr(rate), "is_default": is_default(rate),
+            "next_ts": next_ts, "mark": px,
+            "vlm_usd": vlm, "oi_usd": oi, "no_spot": True, "age_sec": 0,
+        }
+        prev = by_base.get(base)
+        if prev is None or vlm > prev["vlm_usd"]:  # 两个 HL 币映射到同一个名字：只保留成交额大的，榜单里不重复
+            by_base[base] = row
+    rows = list(by_base.values())
+    if not rows:
+        return None, "HL 快照返回 0 条"
+    return rows, f"ok（{len(rows)} 个在线币）"

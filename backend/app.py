@@ -55,7 +55,7 @@ FUND = {
     "last_at": None,
     "history": {},        # base -> deque[{t, <ex>: apr}]
     "params": {"hold_days": fd.HOLD_DAYS, "cost_pct": round(fd.round_trip_cost() * 100, 3),
-               "exchanges": fd.FUNDING_EXCHANGES,
+               "exchanges": fd.DISPLAY_EXCHANGES,
                "fees": {k: {"spot_pct": round(v["spot"]*100, 4), "perp_pct": round(v["perp"]*100, 4),
                             "spot_maker_pct": (round(v["spot_maker"]*100, 4) if v.get("spot_maker") is not None else None),
                             "perp_maker_pct": (round(v["perp_maker"]*100, 4) if v.get("perp_maker") is not None else None),
@@ -172,6 +172,7 @@ def funding_loop():
             FUND["per_ex"] = {e: ({"ok": True, "n": 0, "secs": None} if e in exs
                                   else {"ok": False, "error": "初始化中", "initializing": True, "n": 0, "tries": 0})
                               for e in fd.FUNDING_EXCHANGES}
+            FUND["per_ex"][hl.EXCHANGE_ID] = {"ok": False, "error": "取数中", "initializing": True, "n": 0, "tries": 0}
         if pending:
             print(f"[资金费率] {', '.join(pending)} 初始化失败，先用其余交易所跑，"
                   f"每 {fd.REJOIN_EVERY} 轮会尝试把它们加回来。")
@@ -179,6 +180,7 @@ def funding_loop():
             print("[资金费率] 没有可用的交易所，资金费率页面将为空。")
             return
         cache = {}   # 每家上一次成功的数据，失败时顶上（并标注多久前）
+        hl_cache = {"rows": None, "ts": 0.0}     # Hyperliquid 上一次成功的快照（走 hl.fetch_snapshot，不在 ccxt 里）
         try:
             tick = 0
             while not STOP.is_set():
@@ -196,6 +198,23 @@ def funding_loop():
                     await asyncio.sleep(FUNDING_INTERVAL_SEC)
                     continue
                 rows, per_ex, spot_by_ex = await fd.fetch_all(exs, cache)
+                # —— Hyperliquid：一个请求取全市场，放到线程里跑（requests 是同步的，别阻塞事件循环）——
+                other_bases = {r["base"] for r in rows}
+                t_hl = time.perf_counter()
+                hl_rows, hl_note = await asyncio.get_running_loop().run_in_executor(None, hl.fetch_snapshot, other_bases)
+                if hl_rows:
+                    hl_cache = {"rows": hl_rows, "ts": time.time()}
+                    rows = rows + hl_rows
+                    per_ex[hl.EXCHANGE_ID] = {"ok": True, "secs": round(time.perf_counter() - t_hl, 2), "tries": 1,
+                                              "n": len(hl_rows), "stale_sec": 0}
+                else:
+                    age = time.time() - hl_cache["ts"] if hl_cache["rows"] else None
+                    info = {"ok": False, "error": hl_note[:60], "secs": round(time.perf_counter() - t_hl, 2), "tries": 1, "n": 0}
+                    if hl_cache["rows"] and age is not None and age <= fd.STALE_MAX_SEC:
+                        for r0 in hl_cache["rows"]:
+                            rr = dict(r0); rr["age_sec"] = int(age); rows.append(rr)
+                        info["stale_sec"] = int(age); info["n"] = len(hl_cache["rows"])
+                    per_ex[hl.EXCHANGE_ID] = info
                 # 仍在 pending 的交易所，在页面上显示"初始化中"，而不是消失
                 for ex_id in pending:
                     per_ex[ex_id] = {"ok": False, "error": "初始化中", "initializing": True, "n": 0, "tries": 0}
