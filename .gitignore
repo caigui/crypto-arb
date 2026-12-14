@@ -23,3 +23,7 @@ __pycache__/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+
+# AI 改代码前留的备份（*.bak_日期_说明），只在本机留着，别进公开仓库
+*.bak
+*.bak_*
