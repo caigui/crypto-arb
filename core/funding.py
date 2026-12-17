@@ -20,9 +20,15 @@ import ccxt.async_support as ccxta
 from config import get
 
 # ===== 可调参数 =====
-FUNDING_EXCHANGES = ["okx", "gate", "bitget"]   # 用 ccxt 取数的三家；bybit / binance 在当前网络下 403 / 451
-HL_EXCHANGE = "hyperliquid"                     # 单独走 hl.fetch_snapshot（一个请求取全市场），没有现货腿
-DISPLAY_EXCHANGES = FUNDING_EXCHANGES + [HL_EXCHANGE]   # 页面上显示的列
+# 2026-12-15 东哥决定：数据源只用 币安 + Hyperliquid + OKX；gate、bitget 不再测试、不再维护（代码保留，要用时加回 FUNDING_EXCHANGES）。
+FUNDING_EXCHANGES = ["okx"]                     # 用 ccxt 取数的交易所（gate / bitget 已下线；bybit 在美国 403）
+LEGACY_EXCHANGES = ["gate", "bitget"]           # 已下线，代码与费率表保留
+HL_EXCHANGE = "hyperliquid"                     # 单独走 hl.fetch_snapshot（一个请求取全市场），USDC 本位，没有现货腿
+BN_USDT = "binance"                             # 币安 U 本位（USDT）：走 binance.fetch_snapshot，有现货（币安现货主要是 USDT 交易对）
+BN_USDC = "binance_usdc"                        # 币安 USDC 本位：和 HL 抵押品一致，没有现货腿
+DISPLAY_EXCHANGES = FUNDING_EXCHANGES + [BN_USDT, BN_USDC, HL_EXCHANGE]   # 页面上显示的列
+NO_CONFIRM_EXCHANGES = (HL_EXCHANGE, BN_USDC)   # 这些不能用来"印证"别家的期现费率（链上/USDC 抵押，口径不同）
+BN_FAMILY = (BN_USDT, BN_USDC)                  # 同一家交易所的两种合约，互相不算第二家
 HOLD_DAYS = 30                 # 假设持有多少天，用来摊销开平仓成本
 FEE_SPOT_TAKER = 0.0010        # 现货 taker 默认 0.10%（ccxt 默认档位，未计 VIP / 折扣）
 FEE_PERP_TAKER = 0.0005        # 永续 taker 默认 0.05%
@@ -36,6 +42,8 @@ DEFAULT_HOURLY = {
     "gate": [1.25e-5, 2.5e-5],
     "bitget": [6.25e-6, 1.25e-5],
     "hyperliquid": [1.25e-5],       # HL 每小时结算，固定利息分量 = 每 8 小时 0.01%
+    "binance": [1.25e-5],           # 币安：8h 0.01% 或 4h 0.005%，折成每小时都是 1.25e-5（实测 2026-12-15）
+    "binance_usdc": [1.25e-5],
 }
 DEFAULT_TOL = 0.002            # 相对容差 0.2%
 ABNORMAL_APR = 2.0             # |年化| > 200% 视为异常值（小币每小时结算的瞬时极端费率、股票类合约等）：标出来，不参与价差排序。与 lp.FUNDING_ABS_MAX 同一口径
@@ -77,8 +85,10 @@ def to_apr(rate, interval_hours):
 # okx：普通用户，现货 吃0.10%/挂0.08%，合约 吃0.05%/挂0.02%（用户截图 2026-11-29）
 EXCHANGE_FEES = {
     "okx":    {"spot": 0.0010, "perp": 0.0005, "spot_maker": 0.0008, "perp_maker": 0.0002, "verified": True},
-    "gate":   {"spot": FEE_SPOT_TAKER, "perp": FEE_PERP_TAKER, "verified": False},
-    "bitget": {"spot": FEE_SPOT_TAKER, "perp": FEE_PERP_TAKER, "verified": False},
+    # 币安普通用户公开档位（binance.com 官方文章，2026-10）：现货吃/挂都是 0.10%；U 本位合约挂 0.02% / 吃 0.05%。
+    # 不是用户账户的实际费率（BNB 抵扣、VIP 等级都会变），所以 verified=False，页面标⚠未核对。
+    "binance": {"spot": 0.0010, "perp": 0.0005, "spot_maker": 0.0010, "perp_maker": 0.0002, "verified": False},
+    # gate / bitget 已下线（2026-12-15），费率表不再放这里；要加回时参考通用档 FEE_SPOT_TAKER / FEE_PERP_TAKER。
 }
 
 
@@ -247,8 +257,10 @@ def build_board(all_rows, spot_by_ex=None):
         # 不能用来验证 CEX 的期现费率）给出 **非默认、同方向（为正）** 的费率，才算可信。
         # 只数"有几家有合约"不够：例如 gate 112%、okx 和 bitget 都是默认值 10.95%，三家都有合约，但只有一家给出真实费率。
         if carry:
+            carry_fam = BN_FAMILY if carry["exchange"] in BN_FAMILY else (carry["exchange"],)
             n_confirm = sum(1 for x in rows
-                            if x["exchange"] not in (carry["exchange"], HL_EXCHANGE)
+                            if x["exchange"] not in carry_fam
+                            and x["exchange"] not in NO_CONFIRM_EXCHANGES
                             and not x["is_default"] and x["apr"] > 0)
         else:
             n_confirm = 0
@@ -264,7 +276,8 @@ def build_board(all_rows, spot_by_ex=None):
                 "apr": x["apr"], "rate": x["rate"], "interval_h": x["interval_h"],
                 "interval_known": x["interval_known"], "is_default": x["is_default"],
                 "age_sec": x.get("age_sec", 0), "next_ts": x["next_ts"],
-                "vlm_usd": x.get("vlm_usd"), "oi_usd": x.get("oi_usd")} for x in rows},
+                "vlm_usd": x.get("vlm_usd"), "oi_usd": x.get("oi_usd"),
+                "symbol": x.get("bn_symbol")} for x in rows},          # 币安的合约原名（1000PEPEUSDT 这类），取历史用；其他所为 None
             "n_venues": len(rows),
             "best_ex": best["exchange"], "best_apr": best["apr"],
             "worst_ex": worst["exchange"], "worst_apr": worst["apr"],
@@ -437,6 +450,54 @@ async def fetch_all(exs, cache=None):
             per_ex[ex_id] = {"ok": True, "secs": round(secs, 2), "tries": tries, "n": len(res), "stale_sec": 0}
     spot_by_ex = {i: spot for i, (_, _, spot) in exs.items()}
     return rows, per_ex, spot_by_ex
+
+
+# ---------------- 进场结论（每轮实时算，不写死）----------------
+# 输入只用榜单里已有、可验证的字段，不引入新猜测。四档：do（可做）/ careful（小心）/ wait（等）/ no（不做）。
+VERDICT_BE_DO = 15          # 回本 ≤ 15 天才算"可做"
+VERDICT_BE_MAX = 30         # 回本 > 30 天一律"不做"（持有期 30 天都回不了本）
+VERDICT_MIN_VLM_USD = 2e7   # 做期现那家的 24h 成交额 ≥ 2000 万美元才算盘口够厚；低于它降一档
+
+
+def verdict_of(b, net_apr, breakeven, carry_vlm_usd, spike=False, hist=None):
+    """返回 (档位, 一句理由)。net_apr/breakeven 由调用方按用户当前参数算好传入（本函数不读全局参数）。
+    carry_vlm_usd=None 表示该所没给成交额（okx）：不能因此判"薄"，但会在理由里注明"成交额未知"。
+    hist = binance.stability(...) 的返回（过去约 30 天的实际结算记录），没有就 None（不影响原规则，理由里不提）。
+      · 过去 30 天里费率为正的结算占比 < 60%：这个费率不是常态 → 降为"小心"
+      · 当前年化比历史中位数高出 15 个百分点以上：现在偏高，可能回落 → 降为"小心"
+      · 历史中位年化本身扣完成本后（用 breakeven 反推不了，这里只看中位 ≤ 0）为负：这个币长期付钱 → 降为"小心" """
+    if not b.get("carry_ex"):
+        return "no", (b.get("reason") or "做不了期现")[:40]
+    if b.get("carry_abnormal"):
+        return "no", "费率异常（年化超过 200%），多半是小币或特殊合约，不碰"
+    if net_apr is None or net_apr <= 0:
+        return "no", "扣完开平仓成本后净年化不为正"
+    if breakeven is None or breakeven > VERDICT_BE_MAX:
+        return "no", f"回本要 {breakeven:.0f} 天，超过 {VERDICT_BE_MAX} 天，费率稍一变就亏" if breakeven else "回本天数算不出"
+    if b.get("single_source"):
+        return "wait", "只有一家给出真实费率，没有第二家印证，先观察"
+    reasons = []
+    level = "do"
+    if breakeven > VERDICT_BE_DO:
+        level = "careful"; reasons.append(f"回本 {breakeven:.0f} 天偏长")
+    if carry_vlm_usd is not None and carry_vlm_usd < VERDICT_MIN_VLM_USD:
+        level = "careful"; reasons.append(f"日成交额只有 {carry_vlm_usd/1e6:.0f} 百万美元，盘口偏薄")
+    if spike:
+        level = "careful"; reasons.append("当前费率明显高于近期水平（尖峰），可能是一过性")
+    if hist:
+        if hist["pos_share"] < 0.6:
+            level = "careful"; reasons.append(f"过去 {hist['days']:.0f} 天只有 {hist['pos_share']*100:.0f}% 的结算费率为正，不是常态")
+        if hist["vs_now"] is not None and hist["vs_now"] > 0.15:
+            level = "careful"; reasons.append(f"现在比过去 {hist['days']:.0f} 天的中位数（{hist['med_apr']*100:.1f}%）高 {hist['vs_now']*100:.0f} 个点，可能回落")
+        if hist["med_apr"] <= 0:
+            level = "careful"; reasons.append(f"过去 {hist['days']:.0f} 天的中位费率年化 {hist['med_apr']*100:.1f}%，长期是付钱的")
+    if level == "do":
+        why = f"回本 {breakeven:.0f} 天，有第二家印证"
+        why += "，成交额够" if carry_vlm_usd is not None else "，成交额未知（该所不提供）"
+        if hist:
+            why += f"；过去 {hist['days']:.0f} 天中位 {hist['med_apr']*100:.1f}%、{hist['pos_share']*100:.0f}% 的结算为正"
+        return "do", why
+    return "careful", "；".join(reasons)
 
 # ---------------- 历史资金费率（给 LP 加对冲页的回放用）----------------
 HIST_CACHE_TTL = 6 * 3600

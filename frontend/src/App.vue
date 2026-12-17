@@ -3,24 +3,22 @@ import { apiUrl, poll } from './api.js'
 // 整站外壳：暖米色 + 深绿墨色（借鉴群友 Yield Atlas 的皮肤）、左侧竖导航、顶部"LIVE"状态
 // （借鉴 dfarm 的"页面骨架"：每页都有清楚的标题与数据是否在更新的提示）。
 // 三个页面的内部代码不动，靠 Naive UI 主题变量统一成同一套配色。
-import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { NConfigProvider, NGlobalStyle } from 'naive-ui'
-// 价差页只在本机开发时存在：线上构建（import.meta.env.DEV 为 false）整页裁掉，连代码都不进 dist
-const SpreadPage = import.meta.env.DEV ? defineAsyncComponent(() => import('./SpreadPage.vue')) : null
 import FundingPage from './FundingPage.vue'
 import LpPage from './LpPage.vue'
 import MechanismPage from './MechanismPage.vue'
 import BasisPage from './BasisPage.vue'
-import ExitPage from './ExitPage.vue'
 
-const tab = ref('lp')
+const tab = ref('funding')   // 默认进资金费率（主战场）
 const NAV = [
+  { key: 'funding', label: '资金费率', hint: '币安 / Hyperliquid / OKX，扣成本后的净年化' },
+  { key: 'basis', label: '期现回放', hint: '现货买 + 永续空：要拿多久才回本' },
   { key: 'lp', label: 'LP 收益真相', hint: '池子手续费 − 无常损失 + 对冲' },
   { key: 'mech', label: 'LP 加对冲', hint: '同样的波动，方向不同结果怎么变' },
-  { key: 'basis', label: '期现回放', hint: '现货买 + 永续空：要拿多久才回本' },
-  { key: 'exit', label: '进场门槛', hint: '价差要多大才值得做：跨所双永续' },
-  { key: 'funding', label: '资金费率', hint: '期现 / 跨所，扣成本后的净年化' },
-  ...(import.meta.env.DEV ? [{ key: 'spread', label: '跨所价差', hint: '第一周：现货搬砖为什么不行（仅本机）' }] : []),
+  // 2026-12-16 从导航去掉（页面文件和后端接口保留，要恢复加回一行即可）：
+  //   { key: 'exit', label: '进场门槛', ... }   结论已定：门槛 ≤20% 全亏，属于重复验证
+  //   { key: 'spread', label: '跨所价差', ... }  现货搬砖已证明不可行，且仍用 gate/bitget，不再维护
 ]
 const cur = computed(() => NAV.find((n) => n.key === tab.value))
 
@@ -84,12 +82,10 @@ onBeforeUnmount(() => stopPoll && stopPoll())
           <div class="crumb">{{ cur.label }} <span>· {{ cur.hint }}</span></div>
         </div>
         <div class="pane">
-          <LpPage v-if="tab === 'lp'" />
-          <MechanismPage v-else-if="tab === 'mech'" />
+          <FundingPage v-if="tab === 'funding'" />
           <BasisPage v-else-if="tab === 'basis'" />
-          <ExitPage v-else-if="tab === 'exit'" />
-          <FundingPage v-else-if="tab === 'funding'" />
-          <component :is="SpreadPage" v-else-if="SpreadPage" />
+          <LpPage v-else-if="tab === 'lp'" />
+          <MechanismPage v-else-if="tab === 'mech'" />
         </div>
       </main>
     </div>

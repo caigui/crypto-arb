@@ -79,21 +79,12 @@ SNAPSHOT_TIMEOUT = 25
 
 
 def to_base(name, other_bases=None):
-    """Hyperliquid 币名 → 其他交易所常用的基础币名。
-    HL 的千倍币叫 kPEPE / kBONK（k 前缀 + 大写），okx、gate 多数叫 PEPE / BONK，bitget 有的叫 1000BONK。
-    other_bases：其他交易所已出现的基础币名集合；给了就**只在命中的写法里选**（先原名、再去 k、再 1000 前缀），
-    都不命中就返回原名（保证不会把两个不同的币错并到一起）。
-    实测 2026-12-14：179 个在线币里 141 个三家都对得上，36 个只有部分所有，2 个三家都没有。"""
-    cands = [name]
+    """Hyperliquid 币名 → 榜单里的统一币名：**去掉 k 前缀**（kPEPE→PEPE、kLUNC→LUNC），与 okx 的 PEPE、币安的 1000PEPE（币安侧去 1000）对上。
+    不再依赖别的交易所叫什么（gate、bitget 已下线）。other_bases 参数保留以兼容调用，不再使用。
+    k 前缀只在"k + 大写字母"时才去（kPEPE 去，kaito 之类小写开头的不动）。"""
     if len(name) > 1 and name[0] == "k" and name[1].isupper():
-        b = name[1:]
-        cands += [b, "1000" + b]
-    if other_bases:
-        for c in cands:
-            if c in other_bases:
-                return c
-        return name
-    return cands[1] if len(cands) > 1 else name
+        return name[1:]
+    return name
 
 
 def fetch_snapshot(other_bases=None):

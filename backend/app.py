@@ -9,6 +9,7 @@ import re
 import os
 import asyncio
 import sys
+import json
 import threading
 import time
 from collections import deque
@@ -31,6 +32,8 @@ import lp  # noqa: E402
 import lp_sim  # noqa: E402
 import basis_sim  # noqa: E402
 import hl  # noqa: E402
+import binance as bn  # noqa: E402
+from config import DATA_DIR  # noqa: E402   # 币安线程/自检落盘用
 import exit_sim  # noqa: E402
 from config import LOG_DIR  # noqa: E402
 
@@ -46,6 +49,8 @@ DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 HISTORY_LEN = 720    # 每个交易对保留最近 720 轮（约 3 小时）
 FUNDING_INTERVAL_SEC = 120   # 资金费率每 2 分钟拉一轮（费率按小时/4h/8h 才变，不需要更快）
 FUNDING_HISTORY_LEN = 720    # 每个币保留最近 720 个采样点（约 24 小时）
+# 多时间窗平均年化：按每 2 分钟一点换算成点数。偶尔取数失败会漏点，所以是"约"；重启（每天 04:00）后从零累积，不足一个窗口的按已有点数算并标 n
+FUND_WINDOWS = {"h1": 30, "h4": 120, "h24": 720}
 
 FUND_LOCK = threading.Lock()
 FUND = {
@@ -164,15 +169,198 @@ def _save_funding_snapshot(rows, now):
         print(f"[资金费率] 快照写入失败：{type(e).__name__}: {e}")
 
 
+HIST_FILE = DATA_DIR / "board_history.json"
+HIST_KEEP_PTS = 120          # 落盘只存最近 120 点（够印证窗口用），省体积
+HIST_MAX_AGE_S = 6 * 3600    # 启动读回时只认 6 小时内的点；再旧的是上次开机留下的，不能当"近 4 小时"
+HIST_SAVE_EVERY_SEC = 600
+_hist_saved_at = [0.0]
+
+
+def _hist_save():
+    """把榜单点历史（最近 120 点）写盘。写临时文件再替换，避免写一半被读到。点里的 t 是 'HH:MM:SS' 没有日期，所以另存绝对时间戳 ts。"""
+    with FUND_LOCK:
+        snap = {b: [dict(p) for p in list(dq)[-HIST_KEEP_PTS:]] for b, dq in FUND["history"].items()}
+    out = {"saved_at": time.time(), "pts": snap}
+    tmp = HIST_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, HIST_FILE)
+    _hist_saved_at[0] = time.time()
+
+
+def _hist_load():
+    """启动时读回。整份文件的 saved_at 超过 6 小时就整体丢弃（点里没有绝对时间，只能按整份判断）。"""
+    try:
+        d = json.loads(HIST_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return 0
+    age = time.time() - float(d.get("saved_at", 0))
+    if age > HIST_MAX_AGE_S:
+        print(f"[资金费率] 榜单点历史是 {age/3600:.1f} 小时前存的，太旧，不读")
+        return 0
+    n = 0
+    for b, pts in (d.get("pts") or {}).items():
+        dq = FUND["history"].setdefault(b, deque(maxlen=FUNDING_HISTORY_LEN))
+        for p in pts:
+            dq.append(p); n += 1
+    print(f"[资金费率] 读回榜单点历史 {len(d.get('pts') or {})} 个币、{n} 点（{age/60:.0f} 分钟前存的）")
+    _bn_trace(f"读回榜单点历史 {len(d.get('pts') or {})} 个币、{n} 点（{age/60:.0f} 分钟前存的）")
+    return n
+
+
+CONFIRM_WINDOW = 120        # 近 4 小时（每 2 分钟一点）
+CONFIRM_MIN_PTS = 30        # 窗口里至少 30 个点（约 1 小时）才用窗口判断，不够就沿用瞬时结果
+CONFIRM_SHARE = 0.7         # 第二家在窗口内至少 70% 的点"为正且不是默认值"才算印证
+
+
+def _stable_confirm(dq, carry_ex):
+    """做期现那家以外，有没有一家交易所"在近 4 小时里多数时间"给出真实的正费率。
+    返回 (n_stable, detail)；detail = {交易所: 为正占比}，窗口点数不够的交易所不进 detail（调用方按瞬时判断）。
+    不数 HL、币安 USDC（口径不同，和 funding.NO_CONFIRM_EXCHANGES 一致）；币安 USDT 与 USDC 互不算第二家。
+    点里存的是各所年化；"是否默认值"在历史点里没存，所以用 funding.is_default_apr 的近似：年化落在 10.95%±2.2% 或 5.48%±1.1% 视为默认值。"""
+    if not dq:
+        return None, {}
+    fam = fd.BN_FAMILY if carry_ex in fd.BN_FAMILY else (carry_ex,)
+    detail = {}
+    for ex in fd.DISPLAY_EXCHANGES:
+        if ex in fam or ex in fd.NO_CONFIRM_EXCHANGES:
+            continue
+        pts = [p[ex] for p in list(dq)[-CONFIRM_WINDOW:] if p.get(ex) is not None]
+        if len(pts) < CONFIRM_MIN_PTS:
+            continue
+        good = sum(1 for v in pts if v > 0 and not (abs(v - 0.1095) < 0.0024 or abs(v - 0.0548) < 0.0012))
+        detail[ex] = good / len(pts)
+    if not detail:
+        return None, {}
+    return sum(1 for r in detail.values() if r >= CONFIRM_SHARE), detail
+
+
+def _funding_windows(dq, ex_id, now_apr):
+    """该币在参考交易所上，最近 1h / 4h / 24h 的平均年化，以及当前值相对 24h 均值的偏离。
+    dq：该币的历史点 deque（最新的在最后，含当前这一轮）。点数不足时按已有点数算，并回报 n（实际用了几点）。
+    返回 {h1,h4,h24: {avg, n}, dev24: 当前-24h均值（年化小数）, spike: 是否像尖峰}；没历史返回 None。"""
+    if not dq or not ex_id:
+        return None
+    pts = [p.get(ex_id) for p in dq if p.get(ex_id) is not None]
+    if not pts:
+        return None
+    out = {}
+    for k, n in FUND_WINDOWS.items():
+        w = pts[-n:]
+        out[k] = {"avg": sum(w) / len(w), "n": len(w), "full": len(pts) >= n}
+    cur = now_apr if now_apr is not None else pts[-1]
+    base = out["h24"]["avg"]
+    out["dev24"] = cur - base
+    # 尖峰：当前值明显高于近期均值，且均值本身远低于当前（只在 24h 窗口至少有 60 点≈2 小时时才判断，避免刚重启就乱标）
+    out["spike"] = bool(out["h24"]["n"] >= 60 and abs(cur) > 0.2 and abs(cur) > 3 * max(abs(base), 0.05))
+    return out
+
+
+# —— 币安：独立后台线程取数（日本节点上单个全市场请求最慢约 57 秒，不能让它拖住 okx / HL 的刷新）——
+BN = {"rows": None, "ts": 0.0, "note": "尚未取到", "tries": 0, "ok_count": 0, "secs": None, "spot": set()}
+BN_LOCK = threading.Lock()
+BN_HIST = {}                              # base -> bn.stability(...) 的结果（做期现那家是币安的币）
+BN_HIST_LOCK = threading.Lock()
+BN_HIST_EVERY_SEC = 600
+
+
+def binance_hist_loop():
+    """对榜单里"有机会"的币（可做/小心/先等，且做期现那家是币安 USDT）取币安历史资金费率，算稳定性。
+    币数约 60 个，每个一次请求；六小时缓存，所以只有第一轮多花几十秒。独立线程，不拖主循环。"""
+    STOP.wait(60)                                # 等主循环和币安第一轮先跑完
+    while not STOP.is_set():
+        with FUND_LOCK:
+            board = list(FUND["board"])
+        todo = []
+        _dbg = {"board": len(board), "carry": 0, "carry_bn": 0, "net_pos": 0, "be_ok": 0}
+        for b in board:
+            if b.get("carry_ex"): _dbg["carry"] += 1
+            if b.get("carry_ex") == fd.BN_USDT: _dbg["carry_bn"] += 1
+            if b.get("carry_ex") != fd.BN_USDT or b.get("carry_abnormal"):
+                continue
+            net, be = b.get("net_apr"), b.get("breakeven_days")
+            if net is None or net <= 0 or be is None or be > fd.VERDICT_BE_MAX:
+                continue
+            _dbg["be_ok"] += 1
+            v = b["venues"].get(fd.BN_USDT) or {}
+            todo.append((b["base"], v.get("symbol") or (b["base"] + "USDT"), v.get("interval_h"), v.get("apr")))
+        done = fail = 0
+        for base, sym, ih, now_apr in todo:
+            if STOP.is_set():
+                return
+            rows, note = bn.fetch_funding_history(sym)
+            if rows is None and sym.endswith("USDT") and not sym.startswith("1000"):
+                rows, note = bn.fetch_funding_history("1000" + sym)   # 币安的千倍币 base 被规范化去了 1000，这里补试一次
+            if rows is None:
+                fail += 1; _bn_trace(f"历史 {base}: {note}")
+                continue
+            st = bn.stability(rows, ih, now_apr)
+            if st:
+                with BN_HIST_LOCK:
+                    BN_HIST[base] = st
+                done += 1
+            if "缓存" not in note:
+                STOP.wait(0.4)                   # 联网取的才限速
+        _bn_trace(f"历史一轮：候选 {len(todo)}，成功 {done}，失败 {fail} | 筛选 {_dbg}")
+        STOP.wait(BN_HIST_EVERY_SEC if todo else 30)     # 榜单还没带上币安（刚启动）时，30 秒后再看，不要空等 10 分钟
+
+
+BN_INTERVAL_SEC = 300                     # 费率 5 分钟一次（币安结算最快 1 小时，不必更频繁）
+
+
+def _bn_trace(msg):
+    """币安线程的步骤日志写到文件（控制台日志 AI 读不到）。"""
+    try:
+        with open(DATA_DIR / "bn_trace.log", "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().strftime('%H:%M:%S')} {msg}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def binance_loop():
+    _bn_trace("线程启动")
+    while not STOP.is_set():
+        _bn_trace("开始 fetch_snapshot")
+        t0 = time.perf_counter()
+        try:
+            rows, note = bn.fetch_snapshot()
+        except Exception as e:  # noqa: BLE001
+            rows, note = None, f"{type(e).__name__}: {str(e)[:80]}"
+        secs = round(time.perf_counter() - t0, 1)
+        _bn_trace(f"fetch_snapshot 返回 {secs}s rows={len(rows) if rows else 0} note={note[:200]}")
+        with BN_LOCK:
+            BN["tries"] += 1
+            BN["secs"] = secs
+            BN["note"] = note
+            if rows:
+                BN["rows"] = rows
+                BN["ts"] = time.time()
+                BN["ok_count"] += 1
+                BN["spot"] = bn.spot_bases()
+        print(f"[币安] {'ok' if rows else '失败'} {secs}s — {note} | 现货币种 {len(bn.spot_bases())} 个")
+        try:
+            (DATA_DIR / "bn_status.json").write_text(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "ok": bool(rows), "secs": secs,
+                "note": note, "spot_n": len(bn.spot_bases()), "spot_err": bn._SPOT.get("err")}, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            _bn_trace(f"写 bn_status.json 失败：{type(e).__name__}: {e}")
+        # 失败就 60 秒后重试，成功才等满 5 分钟
+        STOP.wait(BN_INTERVAL_SEC if rows else 60)
+
+
 def funding_loop():
     """独立线程里跑自己的 asyncio 事件循环：并发拉各所资金费率，汇总成榜。"""
     async def run():
+        try:
+            _hist_load()
+        except Exception as e:  # noqa: BLE001
+            print(f"[资金费率] 读回榜单点历史失败：{type(e).__name__}: {e}")
         exs, pending = await fd.init_funding_exchanges()
         with FUND_LOCK:
             FUND["per_ex"] = {e: ({"ok": True, "n": 0, "secs": None} if e in exs
                                   else {"ok": False, "error": "初始化中", "initializing": True, "n": 0, "tries": 0})
                               for e in fd.FUNDING_EXCHANGES}
             FUND["per_ex"][hl.EXCHANGE_ID] = {"ok": False, "error": "取数中", "initializing": True, "n": 0, "tries": 0}
+            for _e in (fd.BN_USDT, fd.BN_USDC):
+                FUND["per_ex"][_e] = {"ok": False, "error": "取数中", "initializing": True, "n": 0, "tries": 0}
         if pending:
             print(f"[资金费率] {', '.join(pending)} 初始化失败，先用其余交易所跑，"
                   f"每 {fd.REJOIN_EVERY} 轮会尝试把它们加回来。")
@@ -215,6 +403,23 @@ def funding_loop():
                             rr = dict(r0); rr["age_sec"] = int(age); rows.append(rr)
                         info["stale_sec"] = int(age); info["n"] = len(hl_cache["rows"])
                     per_ex[hl.EXCHANGE_ID] = info
+                # —— 币安：只读后台线程的缓存（不在这里发请求）——
+                with BN_LOCK:
+                    bn_rows, bn_ts, bn_note, bn_secs, bn_spot = BN["rows"], BN["ts"], BN["note"], BN["secs"], set(BN["spot"])
+                if bn_rows:
+                    age = int(time.time() - bn_ts)
+                    if age <= fd.STALE_MAX_SEC:
+                        for r0 in bn_rows:
+                            rr = dict(r0); rr["age_sec"] = age if age > 2 * BN_INTERVAL_SEC else 0
+                            rows.append(rr)
+                    for ex_id in (fd.BN_USDT, fd.BN_USDC):
+                        n_ex = sum(1 for r0 in bn_rows if r0["exchange"] == ex_id)
+                        per_ex[ex_id] = {"ok": age <= fd.STALE_MAX_SEC, "secs": bn_secs, "tries": 1, "n": n_ex if age <= fd.STALE_MAX_SEC else 0,
+                                         "stale_sec": age if age > 2 * BN_INTERVAL_SEC else 0, "note": bn_note[:120]}
+                    spot_by_ex[fd.BN_USDT] = bn_spot            # 空集合 = 现货信息未知（funding.build_board 会按"未知"处理）
+                else:
+                    for ex_id in (fd.BN_USDT, fd.BN_USDC):
+                        per_ex[ex_id] = {"ok": False, "error": bn_note[:80], "initializing": BN["tries"] == 0, "n": 0, "tries": BN["tries"]}
                 # 仍在 pending 的交易所，在页面上显示"初始化中"，而不是消失
                 for ex_id in pending:
                     per_ex[ex_id] = {"ok": False, "error": "初始化中", "initializing": True, "n": 0, "tries": 0}
@@ -233,6 +438,41 @@ def funding_loop():
                         for ex_id, v in b["venues"].items():
                             point[ex_id] = v["apr"]
                         dq.append(point)
+                    # 多时间窗平均年化：看"这个费率持续了多久"。参考所 = 做期现的那一家，没有就用最高费率所
+                    for b in board:
+                        ref_ex = b.get("carry_ex") or b.get("best_ex")
+                        dq = FUND["history"].get(b["base"])
+                        b["win"] = _funding_windows(dq, ref_ex, b["venues"].get(ref_ex, {}).get("apr") if ref_ex else None)
+                        b["win_ex"] = ref_ex
+                        # 印证改看一段时间（近 4 小时多数点），不看瞬时：瞬时的 n_confirm 保留为 n_confirm_now 以便对照
+                        b["n_confirm_now"] = b.get("n_confirm")
+                        if b.get("carry_ex"):
+                            n_st, det = _stable_confirm(dq, b["carry_ex"])
+                            b["confirm_detail"] = det
+                            if n_st is not None:
+                                b["n_confirm"] = n_st
+                                b["single_source"] = n_st < 1
+                    with BN_HIST_LOCK:
+                        for b in board:
+                            h0 = BN_HIST.get(b["base"]) if b.get("carry_ex") == fd.BN_USDT else None
+                            b["hist"] = h0
+                if time.time() - _hist_saved_at[0] > HIST_SAVE_EVERY_SEC:
+                    try:
+                        _hist_save()
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[资金费率] 榜单点历史存盘失败：{type(e).__name__}: {e}")
+                # 一次性自检：币安数据到齐后，把期现候选的统计落盘，供核对（不改任何行为）
+                # 进场结论分布落盘（用默认参数：持有30天、先挂永续再吃现货），每轮覆盖，方便核对规则落点是否合理
+                try:
+                    _verdict_dump(board)
+                except Exception as e:  # noqa: BLE001
+                    _bn_trace(f"结论落盘失败：{type(e).__name__}: {e}")
+                if bn_rows and bn_spot and not FUND.get("bn_check_done"):    # 要等币安行和现货集合都到了才做
+                    FUND["bn_check_done"] = True
+                    try:
+                        _bn_carry_check(board, bn_spot)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[币安自检] 失败：{type(e).__name__}: {e}")
                 await asyncio.sleep(FUNDING_INTERVAL_SEC)
         finally:
             for ex, _perps, _spot in exs.values():
@@ -241,6 +481,55 @@ def funding_loop():
         asyncio.run(run())
     except Exception as e:  # noqa: BLE001
         print(f"[资金费率] 线程异常退出：{type(e).__name__}: {e}")
+
+
+
+def _verdict_dump(board):
+    """用后端自己的 funding.verdict_of 对每个币算结论，写 data/verdict_dump.json。
+    净年化/回本用 board 里已有的 net_apr/breakeven_days（默认参数），与前端"我的参数"为默认值时一致。"""
+    import collections
+    items, cnt = [], collections.Counter()
+    for b in board:
+        net = b.get("net_apr"); be = b.get("breakeven_days")
+        v = (b["venues"].get(b.get("carry_ex")) or {}) if b.get("carry_ex") else {}
+        k, why = fd.verdict_of(b, net, be, v.get("vlm_usd"), spike=bool((b.get("win") or {}).get("spike")), hist=b.get("hist"))
+        cnt[k] += 1
+        if k != "no":
+            items.append({"base": b["base"], "k": k, "ex": b["carry_ex"], "net": round((net or 0) * 100, 2), "be": round(be, 1) if be else None,
+                          "vlm_m": round((v.get("vlm_usd") or 0) / 1e6, 1) if v.get("vlm_usd") is not None else None, "why": why})
+    order = {"do": 0, "careful": 1, "wait": 2}
+    items.sort(key=lambda x: (order[x["k"]], -x["net"]))
+    out = {"at": datetime.now().isoformat(timespec="seconds"), "count": dict(cnt), "rows": len(board), "items": items[:60]}
+    (DATA_DIR / "verdict_dump.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _bn_carry_check(board, bn_spot):
+    """核对币安并入后的期现候选：现货币种数、各所被选为'做期现那一家'的个数、可信度分布、币安相关的典型例子。"""
+    import collections
+    carry = [b for b in board if b.get("carry_ex")]
+    by_ex = collections.Counter(b["carry_ex"] for b in carry)
+    ok_cred = [b for b in carry if not b.get("single_source") and not b.get("carry_abnormal")]
+    bn_carry = [b for b in carry if b["carry_ex"] == fd.BN_USDT]
+    def row(b):
+        return {"base": b["base"], "carry_ex": b["carry_ex"], "carry_apr": round(b["carry_apr"] * 100, 2), "net_apr": round((b["net_apr"] or 0) * 100, 2),
+                "breakeven_days": b["breakeven_days"], "n_confirm": b.get("n_confirm"), "single_source": b.get("single_source"),
+                "abnormal": b.get("carry_abnormal"), "vlm_bn_usd": (b["venues"].get(fd.BN_USDT) or {}).get("vlm_usd")}
+    no_carry_reason = collections.Counter((b.get("reason") or b.get("carry_reason") or "?")[:40] for b in board if not b.get("carry_ex"))
+    out = {
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "bn_spot_bases": len(bn_spot), "board_rows": len(board), "carry_rows": len(carry),
+        "carry_by_exchange": dict(by_ex), "carry_credible": len(ok_cred), "carry_single_source": sum(1 for b in carry if b.get("single_source")),
+        "carry_abnormal": sum(1 for b in carry if b.get("carry_abnormal")),
+        "bn_usdt_rows_in_board": sum(1 for b in board if fd.BN_USDT in b["venues"]),
+        "bn_rows_without_spot": [b["base"] for b in board if fd.BN_USDT in b["venues"] and b["base"] not in bn_spot][:60],
+        "top_credible_by_net_apr": [row(b) for b in sorted(ok_cred, key=lambda x: -(x["net_apr"] or -9))[:15]],
+        "bn_carry_top": [row(b) for b in sorted(bn_carry, key=lambda x: -(x["net_apr"] or -9))[:10]],
+        "no_carry_reasons": dict(no_carry_reason.most_common(8)),
+        "board_keys": sorted(board[0].keys()) if board else [],
+    }
+    (DATA_DIR / "bn_carry_check.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"[币安自检] 期现候选 {len(carry)} 个（可信 {len(ok_cred)}），见 data/bn_carry_check.json")
+
 
 def _funding_apr_by_base():
     """从资金费率榜取"每个币做空永续的年化"。多家取中位数（比取最高保守），并忽略默认基准费率。"""
@@ -714,6 +1003,8 @@ def _restart_watchdog():
 async def lifespan(app):
     if ENABLE_SCAN:
         threading.Thread(target=scan_loop, daemon=True).start()
+    threading.Thread(target=binance_loop, daemon=True).start()   # 币安独立线程（慢请求不拖主循环）
+    threading.Thread(target=binance_hist_loop, daemon=True).start()   # 币安历史资金费率（稳不稳）
     threading.Thread(target=funding_loop, daemon=True).start()
     threading.Thread(target=lp_loop, daemon=True).start()
     threading.Thread(target=_funding_history_job, daemon=True).start()

@@ -39,6 +39,7 @@ const fillOptions = [
   { label: '先挂现货，再吃永续', value: 'spot_maker' },
   { label: '全挂单（最省，可能不成交）', value: 'maker' },
 ]
+const EX_NAME = { binance: '币安 USDT', binance_usdc: '币安 USDC', hyperliquid: 'Hyperliquid', okx: 'OKX' }
 const feeTable = computed(() => (data.value && data.value.params.fees) || {})
 const FALLBACK = { spot_pct: 0.10, perp_pct: 0.05, spot_maker_pct: null, perp_maker_pct: null, verified: false }
 const feesOf = (ex) => (data.value && data.value.params.fees && data.value.params.fees[ex]) || FALLBACK
@@ -66,6 +67,37 @@ const breakevenOf = (b) => {
   const daily = Math.abs(b.carry_apr) / 365
   return daily <= 1e-9 ? null : costOf(b) / daily
 }
+// —— 进场结论：规则与后端 core/funding.py 的 verdict_of 一致，但净年化/回本用的是你"我的参数"，所以改参数结论会跟着变 ——
+const V_BE_DO = 15        // 回本 ≤ 15 天才算"可做"
+const V_BE_MAX = 30       // 回本 > 30 天一律"不做"
+const V_MIN_VLM = 2e7     // 做期现那家日成交额 ≥ 2000 万美元，否则降一档（okx 不提供成交额：不判薄，只注明未知）
+const VERDICT_LABEL = { do: '可做', careful: '小心', wait: '先等', no: '不做' }
+const VERDICT_TYPE = { do: 'success', careful: 'warning', wait: 'info', no: 'default' }
+const VERDICT_ORDER = { do: 0, careful: 1, wait: 2, no: 3 }
+const verdictOf = (b) => {
+  if (!b.carry_ex) return { k: 'no', why: b.reason || '做不了期现' }
+  if (b.carry_abnormal) return { k: 'no', why: '费率异常（年化超过 200%），多半是小币或特殊合约，不碰' }
+  const net = netOf(b), be = breakevenOf(b)
+  if (net === null || net <= 0) return { k: 'no', why: '扣完开平仓成本后净年化不为正' }
+  if (be === null || be > V_BE_MAX) return { k: 'no', why: `回本要 ${be === null ? '?' : Math.round(be)} 天，超过 ${V_BE_MAX} 天，费率稍一变就亏` }
+  if (b.single_source) return { k: 'wait', why: '只有一家给出真实费率，没有第二家印证，先观察' }
+  const v = b.venues && b.venues[b.carry_ex]
+  const vlm = v ? v.vlm_usd : null
+  const why = []
+  let k = 'do'
+  if (be > V_BE_DO) { k = 'careful'; why.push(`回本 ${Math.round(be)} 天偏长`) }
+  if (vlm !== null && vlm !== undefined && vlm < V_MIN_VLM) { k = 'careful'; why.push(`日成交额只有 ${Math.round(vlm / 1e6)} 百万美元，盘口偏薄`) }
+  if (b.win && b.win.spike) { k = 'careful'; why.push('当前费率明显高于近期水平（尖峰），可能是一过性') }
+  // 过去约 30 天的实际结算记录（后端从币安公开历史接口取，目前只有"做期现在币安"的币有）
+  const hs = b.hist
+  if (hs) {
+    if (hs.pos_share < 0.6) { k = 'careful'; why.push(`过去 ${Math.round(hs.days)} 天只有 ${Math.round(hs.pos_share * 100)}% 的结算费率为正，不是常态`) }
+    if (hs.vs_now !== null && hs.vs_now !== undefined && hs.vs_now > 0.15) { k = 'careful'; why.push(`现在比过去 ${Math.round(hs.days)} 天的中位数（${(hs.med_apr * 100).toFixed(1)}%）高 ${Math.round(hs.vs_now * 100)} 个点，可能回落`) }
+    if (hs.med_apr <= 0) { k = 'careful'; why.push(`过去 ${Math.round(hs.days)} 天的中位费率年化 ${(hs.med_apr * 100).toFixed(1)}%，长期是付钱的`) }
+  }
+  if (k === 'do') return { k, why: `回本 ${Math.round(be)} 天，有第二家印证` + (vlm === null || vlm === undefined ? '，成交额未知（该所不提供）' : '，成交额够') + (hs ? `；过去 ${Math.round(hs.days)} 天中位 ${(hs.med_apr * 100).toFixed(1)}%、${Math.round(hs.pos_share * 100)}% 的结算为正` : '') }
+  return { k, why: why.join('；') }
+}
 const onlyMajor = ref(true)       // 默认只看主流币，避免一打开就是几百个小币
 const onlyDoable = ref(false)     // 只看"能做期现"的
 const hlMinVlm = ref(1_000_000)   // Hyperliquid 日成交额门槛（美元）。只作用于"有 HL 数据"的币；0 = 不过滤
@@ -85,8 +117,25 @@ const MAJORS = new Set([
 
 // 期现行是否"可信"：费率年化没有超过 200%，且至少有两家 CEX 能互相印证。不可信的行仍然显示，但排到后面，也不参与"当前净年化最高"
 const carryTrusted = (b) => !b.carry_abnormal && !b.single_source
+// 选中币的多时间窗平均年化（后端按每 2 分钟一点算；服务每天 04:00 重启后从零累积，所以凌晨窗口常常不满）
+const selRow = computed(() => (data.value ? data.value.board.find((b) => b.base === selected.value) : null))
+const WIN_LABEL = { h1: '近 1 小时', h4: '近 4 小时', h24: '近 24 小时' }
+const winText = (w) => {
+  if (!w) return '—'
+  if (!w.full) return `数据不足（已有 ${w.n} 个点，约 ${w.n * 2} 分钟）`
+  return apr(w.avg)
+}
 const hlThin = (b) => hlMinVlm.value > 0 && b.hl_vlm_usd !== null && b.hl_vlm_usd !== undefined && b.hl_vlm_usd < hlMinVlm.value
 const ageText = (sec) => (sec && sec > 0 ? ` · ${Math.max(1, Math.round(sec / 60))}分前` : '')
+// 下次结算：next_ts 是毫秒时间戳。过去的时间（数据取得早、或后端暂停）不能显示成负数，标"已过期"
+const nextText = (ts) => {
+  if (!ts) return '下次结算：该所未提供'
+  const diff = ts - Date.now()
+  const clock = new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  if (diff < 0) return `下次结算：${clock}（已过，等下一轮刷新）`
+  const m = Math.round(diff / 60000)
+  return `下次结算：${clock}（还有 ${m >= 60 ? Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分' : m + ' 分钟'}）`
+}
 const apr = (v, d = 2) => (v === null || v === undefined ? '-' : (v * 100).toFixed(d) + '%')
 const sign = (v) => (v === null || v === undefined ? '' : v > 0 ? 'success' : v < 0 ? 'error' : 'default')
 
@@ -121,19 +170,22 @@ const rows = computed(() => {
   }
   if (onlyDoable.value) list = list.filter((b) => b.carry_apr !== null && b.carry_apr !== undefined)
   if (!showUnknown.value) list = list.filter((b) => !b.any_unknown_interval)
-  // 排序：① 能做期现且可信（按重算后的净年化）→ ② 能做期现但不可信（费率异常或只有一家）→ ③ 不能做期现（按排除默认值/异常值后的跨所年化差）
-  const tier = (b) => (netOf(b) === null ? 2 : carryTrusted(b) ? 0 : 1)
+  // 排序：先按结论档位（可做 → 小心 → 先等 → 不做）；同档内，能做期现的按重算后的净年化，不能做期现的按排除默认值/异常值后的跨所年化差
   return [...list].sort((a, b) => {
-    const ta = tier(a), tb = tier(b)
-    if (ta !== tb) return ta - tb
-    if (ta < 2) return netOf(b) - netOf(a)
+    const va = VERDICT_ORDER[verdictOf(a).k], vb = VERDICT_ORDER[verdictOf(b).k]
+    if (va !== vb) return va - vb
+    const na = netOf(a), nb = netOf(b)
+    if (na !== null && nb !== null) return nb - na
+    if (na !== null) return -1
+    if (nb !== null) return 1
     return (b.spread_real ?? -Infinity) - (a.spread_real ?? -Infinity)
   })
 })
 
 const columns = computed(() => {
+  const EX_LABEL = { binance: '币安 USDT', binance_usdc: '币安 USDC', hyperliquid: 'Hyperliquid', okx: 'OKX' }
   const exCols = exchanges.value.map((ex) => ({
-    title: ex + ' 年化',
+    title: (EX_LABEL[ex] || ex) + ' 年化',
     key: 'ex_' + ex,
     width: ex === 'hyperliquid' ? 150 : 110,
     render: (r) => {
@@ -158,18 +210,28 @@ const columns = computed(() => {
               ),
             }, text + (v.is_default ? ' 默认' : '') + (unknown ? ' ⚠' : '') + (thin ? ' 薄' : '') + ageText(v.age_sec)),
           default: () =>
-            `单次费率 ${(v.rate * 100).toFixed(5)}% ｜ 结算周期 ${v.interval_h}h` +
+            `单次费率 ${(v.rate * 100).toFixed(5)}% ｜ 结算周期 ${v.interval_h}h ｜ ${nextText(v.next_ts)}` +
             (v.is_default ? ' ｜ 这是交易所的默认基准费率（几轮采样不变），不是真实的多空供需，不计入机会' : '') +
             (v.age_sec > 0 ? ` ｜ 这家交易所本轮取数失败，显示的是 ${Math.round(v.age_sec / 60)} 分钟前的数据` : '') +
             (unknown ? '（该所未返回周期，按 8h 估算）' : '') +
             (isHl ? ` ｜ Hyperliquid：每小时结算；24h 成交额 ${usdShort(v.vlm_usd)} 美元，持仓量 ${usdShort(v.oi_usd)} 美元` +
-              (thin ? '；成交额低于你设的门槛，盘口可能很薄，看到的价差未必吃得进去' : '') + '；链上永续，没有现货腿' : ''),
+              (thin ? '；成交额低于你设的门槛，盘口可能很薄，看到的价差未必吃得进去' : '') + '；链上永续，没有现货腿；USDC 本位（OKX、币安 USDT 是 USDT 本位，抵押品与清算机制不同，费率不能直接当同一口径；跟币安 USDC 才是同一抵押品）' : ''),
         },
       )
     },
   }))
   return [
     { title: '币种', key: 'base', width: 90, fixed: 'left' },
+    {
+      title: '结论', key: 'verdict', width: 80, fixed: 'left',
+      render: (r) => {
+        const v = verdictOf(r)
+        return h(NTooltip, {}, {
+          trigger: () => h(NTag, { size: 'small', type: VERDICT_TYPE[v.k], bordered: false }, { default: () => VERDICT_LABEL[v.k] }),
+          default: () => v.why,
+        })
+      },
+    },
     ...exCols,
     {
       title: '跨所年化差',
@@ -214,6 +276,7 @@ const columns = computed(() => {
         if (r.carry_age_sec > 0) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => `期现数据${Math.max(1, Math.round(r.carry_age_sec / 60))}分钟前` }))
         if (r.single_venue) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '仅一所有此合约' }))
         else if (r.single_source && netOf(r) !== null) tags.push(h(NTooltip, {}, { trigger: () => h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '单一来源' }), default: () => '做期现的那一家以外，没有第二家 CEX 给出"非默认、同为正"的真实费率来印证（其余家要么没这个合约，要么是默认值，要么是负的；Hyperliquid 是链上永续，不算印证）。不计入"当前净年化最高"，排在可信行后面。' }))
+        if (r.win && r.win.spike) tags.push(h(NTooltip, {}, { trigger: () => h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '尖峰' }), default: () => `当前值明显高于近期水平：${r.win_ex} 当前 ${apr(r.venues[r.win_ex]?.apr)}，近 24 小时均值 ${apr(r.win.h24.avg)}（已有 ${r.win.h24.n} 个点）。瞬时尖峰通常很难吃到。` }))
         if (r.carry_abnormal) tags.push(h(NTooltip, {}, { trigger: () => h(NTag, { size: 'small', type: 'error', bordered: false }, { default: () => '异常' }), default: () => '做期现的费率年化超过 200%，多半是小币每小时结算的瞬时极端读数或特殊合约，不可持续。不计入"当前净年化最高"，排在可信行后面。' }))
         if (r.zero_others) tags.push(h(NTag, { size: 'small', type: 'warning', bordered: false }, { default: () => '其余所费率为 0' }))
         return h(NSpace, { size: 4 }, { default: () => tags })
@@ -252,9 +315,11 @@ const stat = computed(() => {
   const pos = trusted.filter((x) => netOf(x) > 0)
   const best = [...trusted].sort((a, c) => netOf(c) - netOf(a))[0]
   const doubtful = withNet.length - trusted.length
+  const cnt = { do: 0, careful: 0, wait: 0 }
+  for (const x of b) { const k = verdictOf(x).k; if (k in cnt) cnt[k]++ }
   return {
     n: b.length,
-    pos: pos.length + ' / ' + trusted.length + '（另有 ' + doubtful + ' 个可疑，不计入）',
+    pos: `可做 ${cnt.do} · 小心 ${cnt.careful} · 先等 ${cnt.wait}（净年化为正且可信 ${pos.length}/${trusted.length}，另有 ${doubtful} 个可疑）`,
     best: best ? best.base + ' ' + apr(netOf(best)) : '-',
   }
 })
@@ -270,7 +335,7 @@ const stat = computed(() => {
       <template v-if="feeSpot !== null || feePerp !== null">（你已手动覆盖：现货 {{ feeSpot ?? '各所' }}% / 永续 {{ feePerp ?? '各所' }}%）</template>
       <template v-else>：
         <span v-for="(f, ex) in feeTable" :key="ex" style="margin-right: 10px">
-          {{ ex }} 现货 {{ legPct(ex, 'spot') }}% + 永续 {{ legPct(ex, 'perp') }}%（成本 {{ (2 * (legPct(ex, 'spot') + legPct(ex, 'perp'))).toFixed(2) }}%）{{ f.verified ? '' : '⚠未核对' }}{{ fellBack(ex) ? '（缺挂单费率，已按吃单）' : '' }}
+          {{ EX_NAME[ex] || ex }} 现货 {{ legPct(ex, 'spot') }}% + 永续 {{ legPct(ex, 'perp') }}%（成本 {{ (2 * (legPct(ex, 'spot') + legPct(ex, 'perp'))).toFixed(2) }}%）{{ f.verified ? '' : '⚠未核对' }}{{ fellBack(ex) ? '（缺挂单费率，已按吃单）' : '' }}
         </span>
       </template>。
       这是<b>此刻一次采样</b>的费率，不代表能持续；高年化往往对应小币、低流动性和高爆仓风险。
@@ -296,7 +361,7 @@ const stat = computed(() => {
           <n-input-number v-model:value="feePerp" :min="0" :max="1" :step="0.01" size="small" style="width: 110px" placeholder="按各所" clearable />
         </n-space>
         <n-text depth="3" style="font-size: 12px">
-          留空 = 用各交易所自己的费率（okx 取自你账户截图；gate / bitget 暂用普通档位，标⚠未核对）。填了就对所有币统一覆盖。
+          留空 = 用各交易所自己的费率（okx 取自你账户截图；币安暂用普通档位，标⚠未核对）。填了就对所有币统一覆盖。
         </n-text>
       </n-space>
     </n-card>
@@ -304,16 +369,16 @@ const stat = computed(() => {
     <n-space v-if="data" style="margin-bottom: 12px">
       <n-tag v-for="(st, ex) in data.per_ex" :key="ex"
              :type="st.ok ? 'success' : (st.initializing || st.stale_sec ? 'warning' : 'error')">
-        <template v-if="st.ok">{{ ex }} 在线 {{ st.n }} 个币 · {{ st.secs }}s{{ st.tries > 1 ? ' · 重试' + (st.tries - 1) + '次' : '' }}</template>
-        <template v-else-if="st.initializing">{{ ex }} 初始化未成功，后台会自动重试，成功后自动加入</template>
-        <template v-else-if="st.stale_sec">{{ ex }} 本轮取数失败（{{ st.error }}，已试 {{ st.tries }} 次）· 沿用 {{ Math.round(st.stale_sec / 60) }} 分钟前的数据</template>
-        <template v-else>{{ ex }} 失败（{{ st.error }}，已试 {{ st.tries || '-' }} 次）· 没有可用的数据</template>
+        <template v-if="st.ok">{{ EX_NAME[ex] || ex }} 在线 {{ st.n }} 个币 · {{ st.secs }}s{{ st.tries > 1 ? ' · 重试' + (st.tries - 1) + '次' : '' }}</template>
+        <template v-else-if="st.initializing">{{ EX_NAME[ex] || ex }} 初始化未成功，后台会自动重试，成功后自动加入</template>
+        <template v-else-if="st.stale_sec">{{ EX_NAME[ex] || ex }} 本轮取数失败（{{ st.error }}，已试 {{ st.tries }} 次）· 沿用 {{ Math.round(st.stale_sec / 60) }} 分钟前的数据</template>
+        <template v-else>{{ EX_NAME[ex] || ex }} 失败（{{ st.error }}，已试 {{ st.tries || '-' }} 次）· 没有可用的数据</template>
       </n-tag>
     </n-space>
 
     <n-grid :cols="4" :x-gap="12" style="margin-bottom: 16px">
       <n-gi><n-card><n-statistic label="币种数" :value="stat.n" /></n-card></n-gi>
-      <n-gi><n-card><n-statistic label="净年化为正 / 能做期现" :value="stat.pos" /></n-card></n-gi>
+      <n-gi><n-card><n-statistic label="进场结论（按你的参数实时算）" :value="stat.pos" /></n-card></n-gi>
       <n-gi><n-card><n-statistic label="当前净年化最高" :value="stat.best" /></n-card></n-gi>
       <n-gi><n-card><n-statistic label="已采样轮数" :value="data ? data.rounds : '-'" /></n-card></n-gi>
     </n-grid>
@@ -336,12 +401,19 @@ const stat = computed(() => {
         :max-height="520" size="small" :scroll-x="900"
       />
       <n-text depth="3" style="font-size: 12px; display: block; margin-top: 8px">
-        ⚠ = 该所没有返回结算周期，按 8h 估算（目前 bitget 是这种情况）。<b>hyperliquid</b> 是链上永续、每小时结算，没有现货，所以它那一列只参与“跨所年化差”，不会被选作期现；
-        “薄”= 它的 24h 成交额低于你设的门槛。<b>排序</b>：先放“能做期现且可信”的（按净年化），再放“可疑”的（标“单一来源”= 做期现的那一家以外，没有第二家 CEX 给出非默认、同为正的真实费率来印证；标“异常”= 费率年化超过 200%），最后是不能做期现的；“当前净年化最高”和“净年化为正”的统计只算可信的。okx / gate / bitget 暂时没有取成交额（要多发请求，gate 本来就容易超时），所以只有 HL 有这一列。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
+        <b>结论列</b>：<b>可做</b> = 扣完成本后净年化为正、回本 ≤ 15 天、有第二家真实费率印证、做期现那家日成交额 ≥ 2000 万美元、不是尖峰；<b>小心</b> = 净年化为正但回本 15~30 天、或盘口偏薄、或是尖峰；<b>先等</b> = 只有一家给出真实费率，没人印证；<b>不做</b> = 净年化不为正、回本超过 30 天、费率异常、或买不到现货。鼠标放在标签上看理由。这是按<b>此刻一次采样</b>算的规则判断，不是预测，也不构成投资建议。<br/>⚠ = 该所没有返回结算周期，按 8h 估算（币安没有周期的合约不进榜，所以现在几乎看不到）。<b>币安 USDC</b> 没有现货，和 HL 一样只参与“跨所年化差”，不会被选作期现。<b>hyperliquid</b> 是链上永续、每小时结算，没有现货，所以它那一列只参与“跨所年化差”，不会被选作期现；
+        “薄”= 它的 24h 成交额低于你设的门槛。<b>尖峰</b>：当前年化超过 20%，且是近 24 小时均值的 3 倍以上（至少已有 60 个点≈2 小时才判断）。服务每天 04:00 重启，之后的前几小时窗口还没攒够，会显示“数据不足”，别当成“很稳”。<b>排序</b>：先放“能做期现且可信”的（按净年化），再放“可疑”的（标“单一来源”= 做期现的那一家以外，没有第二家 CEX 给出非默认、同为正的真实费率来印证；标“异常”= 费率年化超过 200%），最后是不能做期现的；“当前净年化最高”和“净年化为正”的统计只算可信的。okx / gate / bitget 暂时没有取成交额（要多发请求，gate 本来就容易超时），所以只有 HL 有这一列。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
       </n-text>
     </n-card>
 
     <n-card :title="selected + ' 各所资金费率年化走势（约最近 24 小时，每 2 分钟一个点）'">
+      <n-text v-if="selRow && selRow.win" depth="2" style="display: block; margin-bottom: 8px; font-size: 13px">
+        <b>{{ selRow.win_ex }}</b> 的平均年化：
+        <span v-for="k in ['h1', 'h4', 'h24']" :key="k" style="margin-right: 14px">{{ WIN_LABEL[k] }} {{ winText(selRow.win[k]) }}</span>
+        <span>｜ 当前相对 24 小时均值 {{ selRow.win.h24.full || selRow.win.h24.n >= 60 ? (selRow.win.dev24 >= 0 ? '+' : '') + apr(selRow.win.dev24) : '—（数据不足）' }}</span>
+        <n-tag v-if="selRow.win.spike" size="small" type="warning" :bordered="false" style="margin-left: 8px">尖峰</n-tag>
+      </n-text>
+      <n-text v-else-if="selRow" depth="3" style="display: block; margin-bottom: 8px; font-size: 12px">这个币还没有历史点（服务刚启动，或参考交易所没有返回）。</n-text>
       <v-chart :option="chartOption" autoresize style="height: 320px" />
     </n-card>
 
